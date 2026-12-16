@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { eligibleRecipients, parseContactsCsv, sendSequentially } = require('../domain');
+const { eligibleRecipients, filterRecipients, parseContactsCsv, sendSequentially } = require('../domain');
 
 test('CSV parsing handles quoted commas and only records explicit consent', () => {
     const result = parseContactsCsv([
@@ -71,4 +71,26 @@ test('delivery queue captures per-recipient failures and continues', async () =>
 
     assert.deepEqual(output.map((result) => result.status), ['failed', 'sent']);
     assert.equal(output[0].error, 'SMTP rejected recipient');
+});
+
+test('filterRecipients applies category, company, city, and exclusion filters', () => {
+    const contacts = [
+        { email: 'a@acme.com', category: 'VIP', company: 'Acme Corp', city: 'Mumbai', consent: true, status: 'active' },
+        { email: 'b@acme.com', category: 'VIP', company: 'Acme Corp', city: 'Delhi', consent: true, status: 'active' },
+        { email: 'c@blocked.org', category: 'VIP', company: 'Acme Corp', city: 'Mumbai', consent: true, status: 'active' },
+        { email: 'd@acme.com', category: 'VIP', company: 'Acme Corp', city: 'Mumbai', consent: false, status: 'active' }
+    ];
+
+    const filtered = filterRecipients(contacts, {
+        category: 'VIP',
+        filterSettings: {
+            category: 'VIP',
+            company: 'acme',
+            city: 'mum',
+            excludedDomains: '@blocked.org',
+            excludedEmails: 'none@acme.com'
+        }
+    });
+
+    assert.deepEqual(filtered.map((c) => c.email), ['a@acme.com']);
 });

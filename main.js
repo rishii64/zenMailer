@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const {
     eligibleRecipients,
+    filterRecipients,
     mapRowsToContacts,
     parseContactsCsv,
     sendSequentially,
@@ -21,14 +22,199 @@ async function persistStore() {
     await fs.writeFile(storePath, JSON.stringify(store, null, 2), 'utf8');
 }
 
-function publicSettings() {
-    const { passwordEncrypted, ...settings } = store.settings;
-    return { ...settings, password: '' };
+const FREE_SMTP_PRESETS = [
+    {
+        id: 'free-google',
+        kind: 'free',
+        label: 'Gmail',
+        host: 'smtp.gmail.com',
+        port: 587,
+        secure: false
+    },
+    {
+        id: 'free-yahoo',
+        kind: 'free',
+        label: 'Yahoo',
+        host: 'smtp.mail.yahoo.com',
+        port: 465,
+        secure: true
+    },
+    {
+        id: 'free-hotmail',
+        kind: 'free',
+        label: 'Hotmail',
+        host: 'smtp-mail.outlook.com',
+        port: 587,
+        secure: false
+    }
+];
+
+function defaultAutoSettings(raw = {}) {
+    return {
+        delayMs: Math.max(0, Math.min(60000, Number(raw.delayMs ?? 1000) || 0)),
+        maxRecipients: Math.max(0, Math.floor(Number(raw.maxRecipients) || 0)),
+        stopAfterConsecutiveFailures: Math.max(0, Math.floor(Number(raw.stopAfterConsecutiveFailures) || 0)),
+        skipPreviouslySent: raw.skipPreviouslySent === true
+    };
 }
 
-function decryptPassword(encoded = '') {
-    if (!encoded || !safeStorage.isEncryptionAvailable()) return '';
-    return safeStorage.decryptString(Buffer.from(encoded, 'base64'));
+function defaultFilterSettings(raw = {}) {
+    return {
+        company: String(raw.company || '').trim(),
+        city: String(raw.city || '').trim(),
+        excludedDomains: String(raw.excludedDomains || '').trim(),
+        excludedEmails: String(raw.excludedEmails || '').trim()
+    };
+}
+
+function ensureNormalizedSettings(raw = {}) {
+    const existingProfiles = Array.isArray(raw.smtpProfiles) ? raw.smtpProfiles : [];
+    const byId = new Map(existingProfiles.map((p) => [p.id, p]));
+    const defaultConn = Math.max(1, Math.min(20, Number(raw.connections) || 3));
+
+    const freeProfiles = FREE_SMTP_PRESETS.map((preset) => {
+        const saved = byId.get(preset.id) || {};
+        const email = String(saved.email || '').trim();
+        return {
+            id: preset.id,
+            kind: 'free',
+            label: preset.label,
+            senderName: String(saved.senderName || '').trim(),
+            email,
+            host: preset.host,
+            port: preset.port,
+            secure: preset.secure,
+            username: String(saved.username || email).trim(),
+            passwordEncrypted: String(saved.passwordEncrypted || ''),
+            enabled: saved.enabled !== false,
+            disabled: saved.disabled === true
+        };
+    });
+
+    const customProfiles = existingProfiles
+        .filter((p) => p && p.kind === 'custom')
+        .map((p) => ({
+            id: String(p.id || `custom-${crypto.randomUUID()}`),
+            kind: 'custom',
+            label: String(p.label || p.host || 'Custom SMTP').trim(),
+            senderName: String(p.senderName || '').trim(),
+            email: String(p.email || '').trim(),
+            host: String(p.host || '').trim(),
+            port: Number(p.port) || 587,
+            secure: p.secure === true,
+            username: String(p.username || '').trim(),
+            passwordEncrypted: String(p.passwordEncrypted || ''),
+            connections: Math.max(1, Math.min(20, Number(p.connections) || defaultConn)),
+            enabled: p.enabled !== false,
+            disabled: p.disabled === true
+        }));
+
+    let autoConfig = raw.autoConfig === 'custom' ? 'custom' : 'free';
+    let activeProfileId = String(raw.activeProfileId || '');
+
+    // Migrate legacy single-SMTP settings if no profile has credentials yet
+    const hasAnyProfileCreds = [...freeProfiles, ...customProfiles].some((p) => p.email || p.passwordEncrypted);
+    if (!hasAnyProfileCreds && (raw.email || raw.host || raw.passwordEncrypted)) {
+        const hostLower = String(raw.host || '').toLowerCase();
+        const matchedFree = freeProfiles.find((p) =>
+            (p.id === 'free-google' && hostLower.includes('gmail'))
+            || (p.id === 'free-yahoo' && hostLower.includes('yahoo'))
+            || (p.id === 'free-hotmail' && (hostLower.includes('outlook') || hostLower.includes('hotmail') || hostLower.includes('office365')))
+        );
+        if (matchedFree) {
+            matchedFree.senderName = String(raw.senderName || '').trim();
+            matchedFree.email = String(raw.email || '').trim();
+            matchedFree.port = Number(raw.port) || matchedFree.port;
+            matchedFree.secure = raw.secure === true;
+            matchedFree.username = String(raw.username || '').trim();
+            matchedFree.passwordEncrypted = String(raw.passwordEncrypted || '');
+            activeProfileId = matchedFree.id;
+            autoConfig = 'free';
+        } else if (raw.host) {
+            const migratedCustom = {
+                id: `custom-${crypto.randomUUID()}`,
+                kind: 'custom',
+                label: String(raw.host || 'Custom SMTP').trim(),
+                senderName: String(raw.senderName || '').trim(),
+                email: String(raw.email || '').trim(),
+                host: String(raw.host || '').trim(),
+                port: Number(raw.port) || 587,
+                secure: raw.secure === true,
+                username: String(raw.username || '').trim(),
+                passwordEncrypted: String(raw.passwordEncrypted || ''),
+                connections: defaultConn,
+                enabled: true,
+                disabled: false
+            };
+            customProfiles.push(migratedCustom);
+            activeProfileId = migratedCustom.id;
+            autoConfig = 'custom';
+        }
+    }
+
+    const allProfiles = [...freeProfiles, ...customProfiles];
+    if (!allProfiles.some((p) => p.id === activeProfileId)) {
+        activeProfileId = allProfiles.find((p) => p.kind === autoConfig && p.email)?.id
+            || allProfiles.find((p) => p.kind === autoConfig)?.id
+            || freeProfiles[0].id;
+    }
+
+    const activeProfile = allProfiles.find((p) => p.id === activeProfileId) || freeProfiles[0];
+    const activeCount = allProfiles.filter((p) =>
+        p.kind === autoConfig
+        && p.enabled !== false
+        && p.disabled !== true
+    ).length;
+
+    return {
+        autoConfig,
+        activeProfileId,
+        connections: activeCount,
+        waitBeforeSending: Math.max(0, Math.floor(Number(raw.waitBeforeSending) || 0)),
+        retryOnError: Math.max(0, Math.min(10, Math.floor(Number(raw.retryOnError) || 0))),
+        rotatePerSmtp: Math.max(1, Math.floor(Number(raw.rotatePerSmtp ?? 1) || 1)),
+        sendingLimitPerMin: Math.max(0, Math.floor(Number(raw.sendingLimitPerMin ?? 60) || 0)),
+        sendingLimitPerHour: Math.max(0, Math.floor(Number(raw.sendingLimitPerHour ?? 3600) || 0)),
+        autoDisableSmtp: Math.max(0, Math.floor(Number(raw.autoDisableSmtp) || 0)),
+        smtpProfiles: allProfiles,
+        defaultAutoSettings: defaultAutoSettings(raw.defaultAutoSettings),
+        defaultFilterSettings: defaultFilterSettings(raw.defaultFilterSettings),
+        senderName: activeProfile.senderName || String(raw.senderName || '').trim(),
+        email: activeProfile.email || String(raw.email || '').trim(),
+        host: activeProfile.host || String(raw.host || '').trim(),
+        port: activeProfile.port || Number(raw.port) || 587,
+        secure: typeof activeProfile.secure === 'boolean' ? activeProfile.secure : raw.secure === true,
+        username: activeProfile.username || String(raw.username || '').trim(),
+        passwordEncrypted: activeProfile.passwordEncrypted || String(raw.passwordEncrypted || '')
+    };
+}
+
+function publicSettings() {
+    const normalized = ensureNormalizedSettings(store.settings);
+    const { passwordEncrypted, smtpProfiles, ...rest } = normalized;
+    return {
+        ...rest,
+        password: '',
+        smtpProfiles: smtpProfiles.map(({ passwordEncrypted: profilePwd, ...profile }) => ({
+            ...profile,
+            password: '',
+            hasPassword: Boolean(profilePwd)
+        }))
+    };
+}
+
+async function decryptPassword(encoded = '') {
+    if (!encoded || !(await safeStorage.isAsyncEncryptionAvailable())) return '';
+    const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(Buffer.from(encoded, 'base64'));
+    if (shouldReEncrypt && encoded === store.settings.passwordEncrypted) {
+        try {
+            store.settings.passwordEncrypted = (await safeStorage.encryptStringAsync(result)).toString('base64');
+            await persistStore();
+        } catch (error) {
+            console.error('Could not re-encrypt stored SMTP password:', error);
+        }
+    }
+    return result;
 }
 
 function sanitizeCustomFields(raw) {
@@ -98,15 +284,66 @@ function normalizedContact(input, existing = null) {
 }
 
 function smtpOptions(settings, password) {
-    if (!settings.host || !settings.username || !settings.email || !password) {
+    const email = String(settings.email || '').trim();
+    const username = String(settings.username || email).trim();
+    if (!settings.host || !username || !email || !password) {
         throw new Error('Complete the sender email, SMTP host, username, and password in App Settings.');
     }
+    const isSecure = settings.secure === true;
+    const port = Number(settings.port) || (isSecure ? 465 : 587);
     return {
         host: settings.host,
-        port: Number(settings.port) || 587,
-        secure: settings.secure === true,
-        auth: { user: settings.username, pass: password }
+        port,
+        secure: isSecure,
+        requireTLS: !isSecure && port === 587,
+        auth: { user: username, pass: password }
     };
+}
+
+async function resolveSendingTransporters(settings) {
+    const normalized = ensureNormalizedSettings(settings);
+    const matching = normalized.smtpProfiles.filter((profile) =>
+        profile.kind === normalized.autoConfig
+        && profile.enabled !== false
+        && profile.disabled !== true
+        && profile.host
+        && profile.email
+        && (profile.username || profile.email)
+        && profile.passwordEncrypted
+    );
+
+    const ordered = matching.sort((a, b) => (a.id === normalized.activeProfileId ? -1 : (b.id === normalized.activeProfileId ? 1 : 0)));
+    const resolved = [];
+    for (const profile of ordered) {
+        const password = await decryptPassword(profile.passwordEncrypted);
+        if (!password) continue;
+        resolved.push({
+            profile,
+            transporter: nodemailer.createTransport(smtpOptions(profile, password))
+        });
+    }
+
+    if (resolved.length === 0) {
+        const fallbackPassword = await decryptPassword(normalized.passwordEncrypted);
+        if (normalized.host && (normalized.username || normalized.email) && normalized.email && fallbackPassword) {
+            resolved.push({
+                profile: {
+                    id: normalized.activeProfileId || 'default',
+                    label: normalized.host,
+                    senderName: normalized.senderName,
+                    email: normalized.email,
+                    consecutiveErrors: 0
+                },
+                transporter: nodemailer.createTransport(smtpOptions(normalized, fallbackPassword))
+            });
+        }
+    }
+
+    if (resolved.length === 0) {
+        const modeLabel = normalized.autoConfig === 'custom' ? 'Custom SMTP' : 'Free SMTP (Gmail, Yahoo, or Hotmail)';
+        throw new Error(`Configure and enable at least one ${modeLabel} account with email, username, and password in App Settings.`);
+    }
+    return resolved;
 }
 
 function emitCampaignUpdate(campaign) {
@@ -152,15 +389,73 @@ function htmlToPlainText(html) {
         .trim();
 }
 
+function mergeGlobalAndCampaignFilter(campaign) {
+    const globalFilter = ensureNormalizedSettings(store.settings).defaultFilterSettings;
+    const localFilter = campaign.filterSettings || {};
+    const combineCsv = (a, b) => [a, b].filter(Boolean).join(', ');
+    return {
+        ...campaign,
+        filterSettings: {
+            category: localFilter.category || campaign.category || 'All',
+            company: localFilter.company || globalFilter.company || '',
+            city: localFilter.city || globalFilter.city || '',
+            excludedDomains: combineCsv(globalFilter.excludedDomains, localFilter.excludedDomains),
+            excludedEmails: combineCsv(globalFilter.excludedEmails, localFilter.excludedEmails)
+        }
+    };
+}
+
+function effectiveCampaignRecipients(campaign) {
+    const settingsAuto = ensureNormalizedSettings(store.settings).defaultAutoSettings;
+    const auto = { ...settingsAuto, ...(campaign.autoSettings || {}) };
+    let recipients = filterRecipients(store.contacts, mergeGlobalAndCampaignFilter(campaign));
+    if (auto.skipPreviouslySent) {
+        const alreadySent = new Set(
+            (campaign.results || [])
+                .filter((entry) => entry && entry.status === 'sent')
+                .map((entry) => String(entry.email || '').trim().toLowerCase())
+        );
+        recipients = recipients.filter((contact) => !alreadySent.has(String(contact.email || '').trim().toLowerCase()));
+    }
+    const maxRecipients = Math.max(0, Number(auto.maxRecipients) || 0);
+    if (maxRecipients > 0) {
+        recipients = recipients.slice(0, maxRecipients);
+    }
+    return recipients;
+}
+
+async function sleepCancellable(ms) {
+    if (ms <= 0) return;
+    const step = 200;
+    let elapsed = 0;
+    while (elapsed < ms) {
+        if (activeCampaign?.stopRequested) break;
+        const chunk = Math.min(step, ms - elapsed);
+        await new Promise((resolve) => setTimeout(resolve, chunk));
+        elapsed += chunk;
+    }
+}
+
 async function runCampaign(campaign) {
-    const settings = store.settings;
-    let transporter;
+    const settings = ensureNormalizedSettings(store.settings);
+    let transporterEntries = [];
     const outcomes = [];
+    const auto = { ...settings.defaultAutoSettings, ...(campaign.autoSettings || {}) };
+    const baseDelayMs = Math.max(0, Math.min(60000, Number(auto.delayMs ?? 1000) || 0));
+    const perMinDelay = settings.sendingLimitPerMin > 0 ? Math.ceil(60000 / settings.sendingLimitPerMin) : 0;
+    const perHourDelay = settings.sendingLimitPerHour > 0 ? Math.ceil(3600000 / settings.sendingLimitPerHour) : 0;
+    const delayMs = Math.max(baseDelayMs, perMinDelay, perHourDelay);
+    const maxFailures = Math.max(0, Number(auto.stopAfterConsecutiveFailures) || 0);
+    const retryLimit = Math.max(0, Number(settings.retryOnError) || 0);
+    const rotateEvery = Math.max(1, Number(settings.rotatePerSmtp) || 1);
+    const autoDisableThreshold = Math.max(0, Number(settings.autoDisableSmtp) || 0);
+    let consecutiveCampaignFailures = 0;
+    let activeIndex = 0;
+    let sentOnCurrentSmtp = 0;
 
     try {
-        const password = decryptPassword(settings.passwordEncrypted);
-        transporter = nodemailer.createTransport(smtpOptions(settings, password));
-        const recipients = eligibleRecipients(store.contacts, campaign.category);
+        transporterEntries = await resolveSendingTransporters(settings);
+        const recipients = effectiveCampaignRecipients(campaign);
         const attachments = Array.isArray(campaign.attachments)
             ? campaign.attachments
                 .filter((item) => item && item.path)
@@ -171,20 +466,38 @@ async function runCampaign(campaign) {
         campaign.sent = 0;
         campaign.failed = 0;
         campaign.opened = null;
+        campaign.progress = 0;
+        campaign.error = '';
+        campaign.finishedAt = '';
         campaign.results = [];
         campaign.startedAt = new Date().toISOString();
         await persistStore();
         emitCampaignUpdate(campaign);
 
+        if (settings.waitBeforeSending > 0) {
+            await sleepCancellable(settings.waitBeforeSending * 1000);
+        }
+
         await sendSequentially(recipients, {
-            delayMs: 1000,
+            delayMs,
             shouldStop: () => activeCampaign?.stopRequested === true,
             send: async (recipient) => {
+                const available = transporterEntries.filter((entry) => !entry.autoDisabled);
+                if (available.length === 0) {
+                    throw new Error('All configured SMTP accounts were auto-disabled after repeated errors.');
+                }
+                if (sentOnCurrentSmtp >= rotateEvery) {
+                    activeIndex = (activeIndex + 1) % available.length;
+                    sentOnCurrentSmtp = 0;
+                }
+                const current = available[activeIndex % available.length];
+                sentOnCurrentSmtp += 1;
+
                 const subject = applyPersonalizationTags(campaign.subject, recipient);
                 const textSource = campaign.body || htmlToPlainText(campaign.html);
                 const text = applyPersonalizationTags(textSource, recipient);
                 const mail = {
-                    from: { name: settings.senderName || settings.email, address: settings.email },
+                    from: { name: current.profile.senderName || current.profile.email, address: current.profile.email },
                     to: recipient.email,
                     subject,
                     text,
@@ -193,10 +506,35 @@ async function runCampaign(campaign) {
                 if (campaign.mode !== 'text' && campaign.html) {
                     mail.html = applyPersonalizationTags(campaign.html, recipient);
                 }
-                return transporter.sendMail(mail);
+
+                let lastError;
+                for (let attempt = 0; attempt <= retryLimit; attempt += 1) {
+                    try {
+                        const info = await current.transporter.sendMail(mail);
+                        current.consecutiveErrors = 0;
+                        return info;
+                    } catch (err) {
+                        lastError = err;
+                        if (activeCampaign?.stopRequested) break;
+                    }
+                }
+
+                current.consecutiveErrors = (current.consecutiveErrors || 0) + 1;
+                if (autoDisableThreshold > 0 && current.consecutiveErrors >= autoDisableThreshold) {
+                    current.autoDisabled = true;
+                    const storedProfile = (store.settings.smtpProfiles || []).find((p) => p.id === current.profile.id);
+                    if (storedProfile) storedProfile.disabled = true;
+                }
+                throw lastError;
             },
             onResult: async (result, completed, total) => {
                 outcomes.push(result);
+                if (result.status === 'failed') consecutiveCampaignFailures += 1;
+                else consecutiveCampaignFailures = 0;
+                if (maxFailures > 0 && consecutiveCampaignFailures >= maxFailures && activeCampaign) {
+                    activeCampaign.stopRequested = true;
+                    campaign.error = `Auto-stopped after ${consecutiveCampaignFailures} consecutive failures.`;
+                }
                 campaign.results = outcomes;
                 campaign.sent = outcomes.filter((entry) => entry.status === 'sent').length;
                 campaign.failed = outcomes.filter((entry) => entry.status === 'failed').length;
@@ -215,7 +553,9 @@ async function runCampaign(campaign) {
         activeCampaign = null;
         await persistStore();
         emitCampaignUpdate(campaign);
-        transporter?.close();
+        for (const entry of transporterEntries) {
+            entry.transporter?.close();
+        }
     }
 }
 
@@ -487,10 +827,11 @@ function registerIpcHandlers() {
         if (!campaign.subject || (!campaign.body && !campaign.html)) {
             throw new Error('The campaign needs a subject and message.');
         }
-        if (eligibleRecipients(store.contacts, campaign.category).length === 0) {
-            throw new Error('No eligible contacts have explicit consent in this category.');
+        if (effectiveCampaignRecipients(campaign).length === 0) {
+            throw new Error('No eligible contacts match this campaign and its filter settings.');
         }
-        smtpOptions(store.settings, decryptPassword(store.settings.passwordEncrypted));
+        const previewTransporters = await resolveSendingTransporters(store.settings);
+        for (const entry of previewTransporters) entry.transporter.close();
         activeCampaign = { id, stopRequested: false };
         void runCampaign(campaign);
         return { started: true };
@@ -502,34 +843,145 @@ function registerIpcHandlers() {
         return { stopped: true };
     });
 
-    ipcMain.handle('settings:save', async (_event, input) => {
-        const password = String(input.password || '');
-        const previousEncrypted = store.settings.passwordEncrypted || '';
-        if (password && !safeStorage.isEncryptionAvailable()) {
-            throw new Error('Secure credential storage is unavailable on this system; SMTP settings were not saved.');
+    ipcMain.handle('campaigns:restart', async (_event, id) => {
+        if (activeCampaign?.id === id) {
+            throw new Error('Stop the running campaign before restarting it.');
         }
-        const passwordEncrypted = password
-            ? safeStorage.encryptString(password).toString('base64')
-            : previousEncrypted;
-        store.settings = {
-            senderName: String(input.senderName || '').trim(),
-            email: String(input.email || '').trim(),
-            host: String(input.host || '').trim(),
-            port: Number(input.port) || 587,
-            secure: input.secure === true,
-            username: String(input.username || '').trim(),
-            passwordEncrypted
+        const index = store.campaigns.findIndex((entry) => entry.id === id);
+        if (index < 0) throw new Error('Campaign not found.');
+        const existing = store.campaigns[index];
+        if (existing.status === 'sending') {
+            throw new Error('Stop the running campaign before restarting it.');
+        }
+        store.campaigns[index] = {
+            ...existing,
+            status: 'draft',
+            total: 0,
+            sent: 0,
+            failed: 0,
+            opened: null,
+            progress: 0,
+            results: [],
+            error: '',
+            lastResult: null,
+            startedAt: '',
+            finishedAt: '',
+            updatedAt: new Date().toISOString()
         };
+        await persistStore();
+        return store.campaigns;
+    });
+
+    ipcMain.handle('campaigns:update-settings', async (_event, payload = {}) => {
+        const index = store.campaigns.findIndex((entry) => entry.id === payload.id);
+        if (index < 0) throw new Error('Campaign not found.');
+        const existing = store.campaigns[index];
+        if (existing.status === 'sending' || activeCampaign?.id === payload.id) {
+            throw new Error('Stop the running campaign before changing its settings.');
+        }
+        const next = { ...existing, updatedAt: new Date().toISOString() };
+        if (payload.autoSettings && typeof payload.autoSettings === 'object') {
+            next.autoSettings = {
+                delayMs: Math.max(0, Math.min(60000, Number(payload.autoSettings.delayMs ?? 1000) || 0)),
+                maxRecipients: Math.max(0, Math.floor(Number(payload.autoSettings.maxRecipients) || 0)),
+                stopAfterConsecutiveFailures: Math.max(0, Math.floor(Number(payload.autoSettings.stopAfterConsecutiveFailures) || 0)),
+                skipPreviouslySent: payload.autoSettings.skipPreviouslySent === true
+            };
+        }
+        if (payload.filterSettings && typeof payload.filterSettings === 'object') {
+            const category = String(payload.filterSettings.category || existing.category || 'All').trim() || 'All';
+            next.category = category;
+            next.filterSettings = {
+                category,
+                company: String(payload.filterSettings.company || '').trim(),
+                city: String(payload.filterSettings.city || '').trim(),
+                excludedDomains: String(payload.filterSettings.excludedDomains || '').trim(),
+                excludedEmails: String(payload.filterSettings.excludedEmails || '').trim()
+            };
+        }
+        store.campaigns[index] = next;
+        await persistStore();
+        return store.campaigns;
+    });
+
+    ipcMain.handle('campaigns:delete', async (_event, id) => {
+        if (activeCampaign?.id === id) {
+            throw new Error('Stop the running campaign before deleting it.');
+        }
+        const target = store.campaigns.find((entry) => entry.id === id);
+        if (!target) throw new Error('Campaign not found.');
+        if (target.status === 'sending') {
+            throw new Error('Stop the running campaign before deleting it.');
+        }
+        store.campaigns = store.campaigns.filter((entry) => entry.id !== id);
+        await persistStore();
+        return store.campaigns;
+    });
+
+    ipcMain.handle('settings:save', async (_event, input = {}) => {
+        const current = ensureNormalizedSettings(store.settings);
+        const existingById = new Map(current.smtpProfiles.map((p) => [p.id, p]));
+        const incomingProfiles = Array.isArray(input.smtpProfiles) ? input.smtpProfiles : current.smtpProfiles;
+
+        const nextProfiles = [];
+        for (const rawProfile of incomingProfiles) {
+            if (!rawProfile || !rawProfile.id) continue;
+            const prev = existingById.get(rawProfile.id) || {};
+            const plainPassword = String(rawProfile.password || '');
+            let passwordEncrypted = prev.passwordEncrypted || '';
+            if (plainPassword) {
+                if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+                    throw new Error('Secure credential storage is unavailable on this system; SMTP settings were not saved.');
+                }
+                passwordEncrypted = (await safeStorage.encryptStringAsync(plainPassword)).toString('base64');
+            }
+            nextProfiles.push({
+                id: String(rawProfile.id),
+                kind: rawProfile.kind === 'custom' ? 'custom' : 'free',
+                label: String(rawProfile.label || rawProfile.host || 'SMTP').trim(),
+                senderName: String(rawProfile.senderName || '').trim(),
+                email: String(rawProfile.email || '').trim(),
+                host: String(rawProfile.host || '').trim(),
+                port: Number(rawProfile.port) || 587,
+                secure: rawProfile.secure === true,
+                username: String(rawProfile.username || '').trim(),
+                passwordEncrypted,
+                connections: Math.max(1, Math.min(20, Number(rawProfile.connections) || Number(input.connections) || 3)),
+                enabled: rawProfile.enabled !== false,
+                disabled: rawProfile.disabled === true
+            });
+        }
+
+        store.settings = ensureNormalizedSettings({
+            ...current,
+            autoConfig: input.autoConfig === 'custom' ? 'custom' : 'free',
+            activeProfileId: String(input.activeProfileId || current.activeProfileId),
+            connections: Math.max(1, Math.min(20, Number(input.connections) || current.connections || 3)),
+            waitBeforeSending: Math.max(0, Math.floor(Number(input.waitBeforeSending) || 0)),
+            retryOnError: Math.max(0, Math.min(10, Math.floor(Number(input.retryOnError) || 0))),
+            rotatePerSmtp: Math.max(1, Math.floor(Number(input.rotatePerSmtp ?? 1) || 1)),
+            sendingLimitPerMin: Math.max(0, Math.floor(Number(input.sendingLimitPerMin ?? 60) || 0)),
+            sendingLimitPerHour: Math.max(0, Math.floor(Number(input.sendingLimitPerHour ?? 3600) || 0)),
+            autoDisableSmtp: Math.max(0, Math.floor(Number(input.autoDisableSmtp) || 0)),
+            smtpProfiles: nextProfiles,
+            defaultAutoSettings: input.defaultAutoSettings || current.defaultAutoSettings,
+            defaultFilterSettings: input.defaultFilterSettings || current.defaultFilterSettings
+        });
         await persistStore();
         return publicSettings();
     });
 
-    ipcMain.handle('settings:test-smtp', async (_event, input) => {
-        const password = String(input.password || '') || decryptPassword(store.settings.passwordEncrypted);
+    ipcMain.handle('settings:test-smtp', async (_event, input = {}) => {
+        const current = ensureNormalizedSettings(store.settings);
+        const profile = input.profileId
+            ? current.smtpProfiles.find((p) => p.id === input.profileId)
+            : null;
+        const encryptedFallback = profile?.passwordEncrypted || current.passwordEncrypted;
+        const password = String(input.password || '') || await decryptPassword(encryptedFallback);
         const transporter = nodemailer.createTransport(smtpOptions(input, password));
         try {
             await transporter.verify();
-            return { ok: true, message: 'SMTP connection verified.' };
+            return { ok: true, message: `SMTP connection verified (${input.host}).` };
         } finally {
             transporter.close();
         }

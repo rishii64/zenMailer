@@ -17,6 +17,9 @@ contextBridge.exposeInMainWorld('zenMailer', {
     exportCampaignFile: (payload) => ipcRenderer.invoke('campaigns:export-file', payload),
     startCampaign: (id) => ipcRenderer.invoke('campaigns:start', id),
     stopCampaign: () => ipcRenderer.invoke('campaigns:stop'),
+    restartCampaign: (id) => ipcRenderer.invoke('campaigns:restart', id),
+    updateCampaignSettings: (payload) => ipcRenderer.invoke('campaigns:update-settings', payload),
+    deleteCampaign: (id) => ipcRenderer.invoke('campaigns:delete', id),
     saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
     testSmtp: (settings) => ipcRenderer.invoke('settings:test-smtp', settings),
     onCampaignUpdate: (callback) => {

@@ -322,6 +322,35 @@ function eligibleRecipients(contacts, category = 'All') {
         && (category === 'All' || contact.category === category));
 }
 
+function normalizeFilterList(value) {
+    if (Array.isArray(value)) {
+        return value.map((item) => String(item || '').trim().toLowerCase()).filter(Boolean);
+    }
+    return String(value || '')
+        .split(/[\s,;]+/)
+        .map((item) => item.trim().toLowerCase())
+        .filter(Boolean);
+}
+
+function filterRecipients(contacts, campaign = {}) {
+    const filter = campaign.filterSettings || {};
+    const category = filter.category || campaign.category || 'All';
+    const companyQuery = String(filter.company || '').trim().toLowerCase();
+    const cityQuery = String(filter.city || '').trim().toLowerCase();
+    const excludedDomains = new Set(normalizeFilterList(filter.excludedDomains).map((d) => d.replace(/^@/, '')));
+    const excludedEmails = new Set(normalizeFilterList(filter.excludedEmails));
+
+    return eligibleRecipients(contacts, category).filter((contact) => {
+        const email = String(contact.email || '').trim().toLowerCase();
+        const domain = email.split('@')[1] || '';
+        if (excludedEmails.has(email)) return false;
+        if (domain && excludedDomains.has(domain)) return false;
+        if (companyQuery && !String(contact.company || '').toLowerCase().includes(companyQuery)) return false;
+        if (cityQuery && !String(contact.city || '').toLowerCase().includes(cityQuery)) return false;
+        return true;
+    });
+}
+
 async function sendSequentially(recipients, options) {
     const results = [];
 
@@ -350,6 +379,7 @@ async function sendSequentially(recipients, options) {
 module.exports = {
     consentFromValue,
     eligibleRecipients,
+    filterRecipients,
     isCampaignEligible,
     mapRowsToContacts,
     parseContactsCsv,
