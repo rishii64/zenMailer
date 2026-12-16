@@ -1,0 +1,664 @@
+const zlib = require('node:zlib');
+
+function decodeXmlEntities(text) {
+    return String(text || '')
+        .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCodePoint(parseInt(hex, 16)))
+        .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(parseInt(dec, 10)))
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&amp;/g, '&');
+}
+
+function stripTags(html) {
+    return decodeXmlEntities(String(html || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function parseZipEntries(buffer) {
+    let eocdOffset = -1;
+    const minOffset = Math.max(0, buffer.length - 65557);
+    for (let offset = buffer.length - 22; offset >= minOffset; offset -= 1) {
+        if (buffer.readUInt32LE(offset) === 0x06054b50) {
+            eocdOffset = offset;
+            break;
+        }
+    }
+    if (eocdOffset < 0) {
+        throw new Error('The Excel (.xlsx) file appears to be corrupted or not a valid ZIP archive.');
+    }
+
+    const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
+    const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+    const entries = new Map();
+    let pos = cdOffset;
+
+    for (let index = 0; index < totalEntries && pos + 46 <= buffer.length; index += 1) {
+        if (buffer.readUInt32LE(pos) !== 0x02014b50) break;
+        const compressionMethod = buffer.readUInt16LE(pos + 10);
+        const compressedSize = buffer.readUInt32LE(pos + 20);
+        const fileNameLen = buffer.readUInt16LE(pos + 28);
+        const extraLen = buffer.readUInt16LE(pos + 30);
+        const commentLen = buffer.readUInt16LE(pos + 32);
+        const localHeaderOffset = buffer.readUInt32LE(pos + 42);
+        const fileName = buffer.toString('utf8', pos + 46, pos + 46 + fileNameLen);
+        pos += 46 + fileNameLen + extraLen + commentLen;
+
+        if (localHeaderOffset + 30 > buffer.length || buffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+            continue;
+        }
+        const localNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
+        const localExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
+        const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+        const compressedData = buffer.subarray(dataStart, dataStart + compressedSize);
+
+        let content = null;
+        if (compressionMethod === 0) content = compressedData;
+        else if (compressionMethod === 8) content = zlib.inflateRawSync(compressedData);
+        if (content) entries.set(fileName, content);
+    }
+
+    return entries;
+}
+
+function colLettersToIndex(ref) {
+    const match = String(ref || '').match(/^([A-Za-z]+)/);
+    if (!match) return -1;
+    const letters = match[1].toUpperCase();
+    let index = 0;
+    for (let i = 0; i < letters.length; i += 1) {
+        index = index * 26 + (letters.charCodeAt(i) - 64);
+    }
+    return index - 1;
+}
+
+function parseSharedStrings(xmlText) {
+    if (!xmlText) return [];
+    const strings = [];
+    const siRegex = /<si\b[^>]*>([\s\S]*?)<\/si>/g;
+    let siMatch;
+    while ((siMatch = siRegex.exec(xmlText)) !== null) {
+        const cleaned = siMatch[1].replace(/<rPh\b[^>]*>[\s\S]*?<\/rPh>/g, '');
+        let value = '';
+        const tRegex = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
+        let tMatch;
+        while ((tMatch = tRegex.exec(cleaned)) !== null) {
+            value += decodeXmlEntities(tMatch[1]);
+        }
+        strings.push(value);
+    }
+    return strings;
+}
+
+function parseAttributes(attrText) {
+    const attrs = {};
+    const regex = /([A-Za-z0-9_:-]+)\s*=\s*"([^"]*)"/g;
+    let match;
+    while ((match = regex.exec(attrText)) !== null) {
+        attrs[match[1]] = decodeXmlEntities(match[2]);
+    }
+    return attrs;
+}
+
+function parseWorksheetXml(xmlText, sharedStrings) {
+    const rows = [];
+    const rowRegex = /<row\b([^>]*)>([\s\S]*?)<\/row>/g;
+    let rowMatch;
+
+    while ((rowMatch = rowRegex.exec(xmlText)) !== null) {
+        const rowAttrs = parseAttributes(rowMatch[1]);
+        const rowIndex = rowAttrs.r ? Math.max(0, Number(rowAttrs.r) - 1) : rows.length;
+        const cells = [];
+        const cellRegex = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
+        let cellMatch;
+
+        while ((cellMatch = cellRegex.exec(rowMatch[2])) !== null) {
+            const attrs = parseAttributes(cellMatch[1]);
+            const body = cellMatch[2] || '';
+            const colIndex = attrs.r ? colLettersToIndex(attrs.r) : cells.length;
+            if (colIndex < 0) continue;
+
+            let value = '';
+            const type = attrs.t || 'n';
+            if (type === 's') {
+                const vMatch = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/);
+                const idx = vMatch ? Number(vMatch[1].trim()) : -1;
+                value = idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx] : '';
+            } else if (type === 'inlineStr') {
+                const tRegex = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
+                let tMatch;
+                while ((tMatch = tRegex.exec(body)) !== null) {
+                    value += decodeXmlEntities(tMatch[1]);
+                }
+            } else if (type === 'b') {
+                const vMatch = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/);
+                value = vMatch && vMatch[1].trim() === '1' ? 'TRUE' : 'FALSE';
+            } else {
+                const vMatch = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/);
+                value = vMatch ? decodeXmlEntities(vMatch[1]) : '';
+            }
+
+            cells[colIndex] = String(value ?? '').trim();
+        }
+
+        const normalized = Array.from({ length: cells.length }, (_v, idx) => cells[idx] ?? '');
+        if (normalized.some((cell) => cell !== '')) {
+            rows[rowIndex] = normalized;
+        }
+    }
+
+    return rows.filter((row) => Array.isArray(row) && row.some((cell) => cell !== ''));
+}
+
+function normalizeZipPath(target) {
+    const clean = String(target || '').replace(/^\/+/, '');
+    return clean.startsWith('xl/') ? clean : `xl/${clean.replace(/^\.\//, '')}`;
+}
+
+function parseXlsxBuffer(buffer) {
+    const entries = parseZipEntries(buffer);
+    const sharedXml = entries.get('xl/sharedStrings.xml')?.toString('utf8') || '';
+    const sharedStrings = parseSharedStrings(sharedXml);
+
+    const workbookXml = entries.get('xl/workbook.xml')?.toString('utf8') || '';
+    const relsXml = entries.get('xl/_rels/workbook.xml.rels')?.toString('utf8') || '';
+    const relMap = new Map();
+
+    const relRegex = /<Relationship\b([^>]*)\/?>/g;
+    let relMatch;
+    while ((relMatch = relRegex.exec(relsXml)) !== null) {
+        const attrs = parseAttributes(relMatch[1]);
+        if (attrs.Id && attrs.Target) {
+            relMap.set(attrs.Id, normalizeZipPath(attrs.Target));
+        }
+    }
+
+    const sheets = [];
+    const sheetRegex = /<sheet\b([^>]*)\/?>/g;
+    let sheetMatch;
+    while ((sheetMatch = sheetRegex.exec(workbookXml)) !== null) {
+        const attrs = parseAttributes(sheetMatch[1]);
+        const rId = attrs['r:id'] || attrs.id;
+        const target = rId ? relMap.get(rId) : null;
+        if (target && entries.has(target)) {
+            const rows = parseWorksheetXml(entries.get(target).toString('utf8'), sharedStrings);
+            sheets.push({ name: attrs.name || `Sheet ${sheets.length + 1}`, rows });
+        }
+    }
+
+    if (sheets.length === 0) {
+        const sheetPaths = [...entries.keys()]
+            .filter((name) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(name))
+            .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        for (const sheetPath of sheetPaths) {
+            const rows = parseWorksheetXml(entries.get(sheetPath).toString('utf8'), sharedStrings);
+            sheets.push({ name: `Sheet ${sheets.length + 1}`, rows });
+        }
+    }
+
+    if (sheets.length === 0) {
+        throw new Error('No worksheets found inside the Excel (.xlsx) file.');
+    }
+
+    return sheets;
+}
+
+function readOle2Stream(buffer, startSector, size, fat, miniFat, miniStream, sectorSize, miniSectorSize, miniCutoff) {
+    const useMini = size < miniCutoff && miniStream;
+    const stepSize = useMini ? miniSectorSize : sectorSize;
+    const table = useMini ? miniFat : fat;
+    const source = useMini ? miniStream : buffer;
+    const chunks = [];
+    let sector = startSector;
+    let remaining = size;
+    const visited = new Set();
+
+    while (sector >= 0 && sector < 0xFFFFFFFA && remaining > 0 && !visited.has(sector)) {
+        visited.add(sector);
+        const offset = useMini ? sector * stepSize : (sector + 1) * stepSize;
+        if (offset < 0 || offset >= source.length) break;
+        const toCopy = Math.min(stepSize, remaining, source.length - offset);
+        chunks.push(source.subarray(offset, offset + toCopy));
+        remaining -= toCopy;
+        sector = table[sector] ?? 0xFFFFFFFE;
+    }
+
+    return Buffer.concat(chunks);
+}
+
+function parseOle2WorkbookStream(buffer) {
+    const sectorSize = 1 << buffer.readUInt16LE(30);
+    const miniSectorSize = 1 << buffer.readUInt16LE(32);
+    const firstDirSector = buffer.readInt32LE(48);
+    const miniCutoff = buffer.readUInt32LE(56);
+    const firstMiniFatSector = buffer.readInt32LE(60);
+    const numMiniFatSectors = buffer.readUInt32LE(64);
+    const firstDifatSector = buffer.readInt32LE(68);
+    const numDifatSectors = buffer.readUInt32LE(72);
+
+    const fatSectors = [];
+    for (let i = 0; i < 109; i += 1) {
+        const sec = buffer.readInt32LE(76 + i * 4);
+        if (sec >= 0) fatSectors.push(sec);
+    }
+
+    let difatSec = firstDifatSector;
+    for (let d = 0; d < numDifatSectors && difatSec >= 0 && difatSec < 0xFFFFFFFA; d += 1) {
+        const offset = (difatSec + 1) * sectorSize;
+        const perSector = (sectorSize / 4) - 1;
+        for (let i = 0; i < perSector; i += 1) {
+            const sec = buffer.readInt32LE(offset + i * 4);
+            if (sec >= 0) fatSectors.push(sec);
+        }
+        difatSec = buffer.readInt32LE(offset + perSector * 4);
+    }
+
+    const fat = [];
+    for (const sec of fatSectors) {
+        const offset = (sec + 1) * sectorSize;
+        if (offset + sectorSize > buffer.length) continue;
+        for (let i = 0; i < sectorSize; i += 4) {
+            fat.push(buffer.readInt32LE(offset + i));
+        }
+    }
+
+    const dirChunks = [];
+    let dirSec = firstDirSector;
+    const seenDir = new Set();
+    while (dirSec >= 0 && dirSec < 0xFFFFFFFA && !seenDir.has(dirSec)) {
+        seenDir.add(dirSec);
+        const offset = (dirSec + 1) * sectorSize;
+        if (offset + sectorSize <= buffer.length) dirChunks.push(buffer.subarray(offset, offset + sectorSize));
+        dirSec = fat[dirSec] ?? 0xFFFFFFFE;
+    }
+    const dirBuffer = Buffer.concat(dirChunks);
+
+    const miniFat = [];
+    let mfSec = firstMiniFatSector;
+    for (let i = 0; i < numMiniFatSectors && mfSec >= 0 && mfSec < 0xFFFFFFFA; i += 1) {
+        const offset = (mfSec + 1) * sectorSize;
+        if (offset + sectorSize <= buffer.length) {
+            for (let j = 0; j < sectorSize; j += 4) {
+                miniFat.push(buffer.readInt32LE(offset + j));
+            }
+        }
+        mfSec = fat[mfSec] ?? 0xFFFFFFFE;
+    }
+
+    let rootEntry = null;
+    let workbookEntry = null;
+    for (let pos = 0; pos + 128 <= dirBuffer.length; pos += 128) {
+        const nameLen = dirBuffer.readUInt16LE(pos + 64);
+        const entryType = dirBuffer.readUInt8(pos + 66);
+        if (entryType === 0 || nameLen < 2) continue;
+        const name = dirBuffer.toString('utf16le', pos, pos + Math.min(64, nameLen - 2)).replace(/\0+$/, '');
+        const startSector = dirBuffer.readInt32LE(pos + 116);
+        const streamSize = dirBuffer.readUInt32LE(pos + 120);
+        if (entryType === 5) rootEntry = { startSector, streamSize };
+        if (entryType === 2 && /^(workbook|book)$/i.test(name)) {
+            workbookEntry = { name, startSector, streamSize };
+        }
+    }
+
+    if (!workbookEntry) {
+        throw new Error('Could not find a Workbook stream in the .xls file.');
+    }
+
+    const miniStream = rootEntry && rootEntry.streamSize > 0
+        ? readOle2Stream(buffer, rootEntry.startSector, rootEntry.streamSize, fat, [], null, sectorSize, miniSectorSize, Infinity)
+        : null;
+
+    return readOle2Stream(
+        buffer,
+        workbookEntry.startSector,
+        workbookEntry.streamSize,
+        fat,
+        miniFat,
+        miniStream,
+        sectorSize,
+        miniSectorSize,
+        miniCutoff
+    );
+}
+
+function decodeRkValue(rk) {
+    const isDiv100 = (rk & 0x01) !== 0;
+    const isInt = (rk & 0x02) !== 0;
+    let num;
+    if (isInt) {
+        num = rk >> 2;
+    } else {
+        const buf = Buffer.alloc(8);
+        buf.writeInt32LE(0, 0);
+        buf.writeInt32LE(rk & ~0x03, 4);
+        num = buf.readDoubleLE(0);
+    }
+    return isDiv100 ? num / 100 : num;
+}
+
+function readBiff8String(chunks, state, lengthBytes = 2) {
+    const readByte = () => {
+        while (state.chunkIdx < chunks.length && state.pos >= chunks[state.chunkIdx].length) {
+            state.chunkIdx += 1;
+            state.pos = 0;
+            state.continued = true;
+        }
+        if (state.chunkIdx >= chunks.length) return 0;
+        const byte = chunks[state.chunkIdx][state.pos];
+        state.pos += 1;
+        return byte;
+    };
+
+    const readUInt16 = () => readByte() | (readByte() << 8);
+    const charCount = lengthBytes === 1 ? readByte() : readUInt16();
+    let flags = readByte();
+    let isUnicode = (flags & 0x01) !== 0;
+    const hasAsian = (flags & 0x04) !== 0;
+    const hasRich = (flags & 0x08) !== 0;
+    const richRuns = hasRich ? readUInt16() : 0;
+    const asianSize = hasAsian ? (readUInt16() | (readUInt16() << 16)) : 0;
+
+    let charsRead = 0;
+    let out = '';
+    while (charsRead < charCount && state.chunkIdx < chunks.length) {
+        if (state.pos >= chunks[state.chunkIdx].length) {
+            state.chunkIdx += 1;
+            state.pos = 0;
+            if (state.chunkIdx >= chunks.length) break;
+            const contFlag = chunks[state.chunkIdx][state.pos];
+            state.pos += 1;
+            isUnicode = (contFlag & 0x01) !== 0;
+        }
+        if (isUnicode) {
+            const code = readUInt16();
+            out += String.fromCharCode(code);
+        } else {
+            out += String.fromCharCode(readByte());
+        }
+        charsRead += 1;
+    }
+
+    let extraBytes = richRuns * 4 + asianSize;
+    while (extraBytes > 0 && state.chunkIdx < chunks.length) {
+        readByte();
+        extraBytes -= 1;
+    }
+
+    return out;
+}
+
+function parseBiff8Records(stream) {
+    const records = [];
+    let pos = 0;
+    while (pos + 4 <= stream.length) {
+        const opcode = stream.readUInt16LE(pos);
+        const len = stream.readUInt16LE(pos + 2);
+        pos += 4;
+        if (pos + len > stream.length) break;
+        records.push({ opcode, offset: pos - 4, data: stream.subarray(pos, pos + len) });
+        pos += len;
+    }
+    return records;
+}
+
+function parseBiff8Workbook(stream) {
+    const records = parseBiff8Records(stream);
+    const sst = [];
+    const boundSheets = [];
+
+    for (let i = 0; i < records.length; i += 1) {
+        const rec = records[i];
+        if (rec.opcode === 0x0085 && rec.data.length >= 8) {
+            const offset = rec.data.readUInt32LE(0);
+            const nameLen = rec.data.readUInt8(6);
+            const flags = rec.data.readUInt8(7);
+            const isUnicode = (flags & 0x01) !== 0;
+            const name = isUnicode
+                ? rec.data.toString('utf16le', 8, 8 + nameLen * 2)
+                : rec.data.toString('latin1', 8, 8 + nameLen);
+            boundSheets.push({ name: name.trim(), offset });
+        } else if (rec.opcode === 0x00FC && rec.data.length >= 8) {
+            const uniqueCount = rec.data.readUInt32LE(4);
+            const chunks = [rec.data.subarray(8)];
+            while (i + 1 < records.length && records[i + 1].opcode === 0x003C) {
+                i += 1;
+                chunks.push(records[i].data);
+            }
+            const readerState = { chunkIdx: 0, pos: 0 };
+            for (let s = 0; s < uniqueCount; s += 1) {
+                sst.push(readBiff8String(chunks, readerState, 2));
+            }
+        }
+    }
+
+    const sheets = [];
+    for (let s = 0; s < boundSheets.length; s += 1) {
+        const sheetInfo = boundSheets[s];
+        const nextOffset = s + 1 < boundSheets.length ? boundSheets[s + 1].offset : stream.length;
+        const rows = [];
+
+        for (const rec of records) {
+            if (rec.offset < sheetInfo.offset || rec.offset >= nextOffset) continue;
+            const d = rec.data;
+            if (rec.opcode === 0x00FD && d.length >= 10) {
+                const r = d.readUInt16LE(0);
+                const c = d.readUInt16LE(2);
+                const sstIdx = d.readUInt32LE(6);
+                rows[r] = rows[r] || [];
+                rows[r][c] = String(sst[sstIdx] ?? '').trim();
+            } else if ((rec.opcode === 0x0204 || rec.opcode === 0x00D6) && d.length >= 8) {
+                const r = d.readUInt16LE(0);
+                const c = d.readUInt16LE(2);
+                const value = readBiff8String([d.subarray(6)], { chunkIdx: 0, pos: 0 }, 2);
+                rows[r] = rows[r] || [];
+                rows[r][c] = value.trim();
+            } else if (rec.opcode === 0x0203 && d.length >= 14) {
+                const r = d.readUInt16LE(0);
+                const c = d.readUInt16LE(2);
+                const num = d.readDoubleLE(6);
+                rows[r] = rows[r] || [];
+                rows[r][c] = String(num);
+            } else if (rec.opcode === 0x027E && d.length >= 10) {
+                const r = d.readUInt16LE(0);
+                const c = d.readUInt16LE(2);
+                const num = decodeRkValue(d.readInt32LE(6));
+                rows[r] = rows[r] || [];
+                rows[r][c] = String(num);
+            } else if (rec.opcode === 0x00BD && d.length >= 6) {
+                const r = d.readUInt16LE(0);
+                const firstCol = d.readUInt16LE(2);
+                const count = (d.length - 6) / 6;
+                rows[r] = rows[r] || [];
+                for (let k = 0; k < count; k += 1) {
+                    const rk = d.readInt32LE(4 + k * 6 + 2);
+                    rows[r][firstCol + k] = String(decodeRkValue(rk));
+                }
+            } else if (rec.opcode === 0x0205 && d.length >= 8) {
+                const r = d.readUInt16LE(0);
+                const c = d.readUInt16LE(2);
+                const val = d.readUInt8(6);
+                const isErr = d.readUInt8(7);
+                rows[r] = rows[r] || [];
+                rows[r][c] = isErr ? '' : (val ? 'TRUE' : 'FALSE');
+            }
+        }
+
+        const cleanRows = rows
+            .filter((row) => Array.isArray(row))
+            .map((row) => Array.from({ length: row.length }, (_v, idx) => row[idx] ?? ''))
+            .filter((row) => row.some((cell) => cell !== ''));
+        sheets.push({ name: sheetInfo.name || `Sheet ${s + 1}`, rows: cleanRows });
+    }
+
+    if (sheets.length === 0) {
+        throw new Error('No worksheets found inside the .xls workbook.');
+    }
+    return sheets;
+}
+
+function parseXmlSpreadsheetOrHtml(text) {
+    if (/<Worksheet\b/i.test(text) && /<Row\b/i.test(text)) {
+        const sheets = [];
+        const wsRegex = /<Worksheet\b([^>]*)>([\s\S]*?)<\/Worksheet>/gi;
+        let wsMatch;
+        while ((wsMatch = wsRegex.exec(text)) !== null) {
+            const attrs = parseAttributes(wsMatch[1]);
+            const rows = [];
+            const rowRegex = /<Row\b[^>]*>([\s\S]*?)<\/Row>/gi;
+            let rowMatch;
+            while ((rowMatch = rowRegex.exec(wsMatch[2])) !== null) {
+                const cells = [];
+                const cellRegex = /<Cell\b([^>]*)(?:\/>|>([\s\S]*?)<\/Cell>)/gi;
+                let cellMatch;
+                while ((cellMatch = cellRegex.exec(rowMatch[1])) !== null) {
+                    const cAttrs = parseAttributes(cellMatch[1]);
+                    const idxAttr = cAttrs['ss:Index'] || cAttrs.Index;
+                    const targetIdx = idxAttr ? Math.max(0, Number(idxAttr) - 1) : cells.length;
+                    const dataMatch = (cellMatch[2] || '').match(/<Data\b[^>]*>([\s\S]*?)<\/Data>/i);
+                    cells[targetIdx] = dataMatch ? decodeXmlEntities(dataMatch[1]).trim() : '';
+                }
+                const normalized = Array.from({ length: cells.length }, (_v, idx) => cells[idx] ?? '');
+                if (normalized.some((cell) => cell !== '')) rows.push(normalized);
+            }
+            sheets.push({ name: attrs['ss:Name'] || attrs.Name || `Sheet ${sheets.length + 1}`, rows });
+        }
+        if (sheets.length > 0) return sheets;
+    }
+
+    if (/<tr\b/i.test(text)) {
+        const rows = [];
+        const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+        let trMatch;
+        while ((trMatch = trRegex.exec(text)) !== null) {
+            const cells = [];
+            const tdRegex = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi;
+            let tdMatch;
+            while ((tdMatch = tdRegex.exec(trMatch[1])) !== null) {
+                cells.push(stripTags(tdMatch[1]));
+            }
+            if (cells.some((cell) => cell !== '')) rows.push(cells);
+        }
+        if (rows.length > 0) return [{ name: 'Sheet 1', rows }];
+    }
+
+    return null;
+}
+
+function parseExcelBuffer(buffer) {
+    if (buffer.length >= 4 && buffer.readUInt32LE(0) === 0x04034b50) {
+        return parseXlsxBuffer(buffer);
+    }
+    if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]))) {
+        const stream = parseOle2WorkbookStream(buffer);
+        return parseBiff8Workbook(stream);
+    }
+    const text = decodeTextBuffer(buffer);
+    const xmlOrHtml = parseXmlSpreadsheetOrHtml(text);
+    if (xmlOrHtml) return xmlOrHtml;
+    return [{ name: 'Sheet 1', rows: parseDelimitedText(text, 'auto').rows }];
+}
+
+function decodeTextBuffer(buffer) {
+    if (buffer.length >= 2 && buffer[0] === 0xFF && buffer[1] === 0xFE) {
+        return buffer.subarray(2).toString('utf16le');
+    }
+    if (buffer.length >= 2 && buffer[0] === 0xFE && buffer[1] === 0xFF) {
+        const swapped = Buffer.allocUnsafe(buffer.length - 2);
+        for (let i = 2; i + 1 < buffer.length; i += 2) {
+            swapped[i - 2] = buffer[i + 1];
+            swapped[i - 1] = buffer[i];
+        }
+        return swapped.toString('utf16le');
+    }
+    return buffer.toString('utf8').replace(/^\uFEFF/, '');
+}
+
+function parseDelimitedRows(text, delimiter) {
+    const rows = [];
+    let row = [];
+    let value = '';
+    let quoted = false;
+
+    for (let index = 0; index < text.length; index += 1) {
+        const character = text[index];
+
+        if (quoted) {
+            if (character === '"' && text[index + 1] === '"') {
+                value += '"';
+                index += 1;
+            } else if (character === '"') {
+                quoted = false;
+            } else {
+                value += character;
+            }
+        } else if (character === '"') {
+            quoted = true;
+        } else if (character === delimiter) {
+            row.push(value.trim());
+            value = '';
+        } else if (character === '\n' || character === '\r') {
+            if (character === '\r' && text[index + 1] === '\n') index += 1;
+            row.push(value.trim());
+            if (row.some((cell) => cell !== '')) rows.push(row);
+            row = [];
+            value = '';
+        } else {
+            value += character;
+        }
+    }
+
+    row.push(value.trim());
+    if (row.some((cell) => cell !== '')) rows.push(row);
+    return rows;
+}
+
+function detectDelimiter(text) {
+    const sampleLines = String(text || '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(0, 12);
+    if (sampleLines.length === 0) return 'lines';
+
+    const candidates = ['\t', ',', ';', '|'];
+    let best = 'lines';
+    let bestScore = 0;
+
+    for (const candidate of candidates) {
+        const counts = sampleLines.map((line) => parseDelimitedRows(line, candidate)[0]?.length || 1);
+        const multiCol = counts.filter((c) => c > 1).length;
+        if (multiCol === 0) continue;
+        const avg = counts.reduce((sum, c) => sum + c, 0) / counts.length;
+        const score = multiCol * 10 + avg;
+        if (score > bestScore) {
+            bestScore = score;
+            best = candidate;
+        }
+    }
+
+    return best;
+}
+
+function parseDelimitedText(text, delimiterOption = 'auto') {
+    const clean = String(text || '').replace(/^\uFEFF/, '');
+    if (!clean.trim()) return { delimiter: 'lines', rows: [] };
+
+    const delimiter = delimiterOption === 'auto' ? detectDelimiter(clean) : delimiterOption;
+
+    if (delimiter === 'lines') {
+        const lines = clean
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+        return { delimiter: 'lines', rows: lines.map((line) => [line]) };
+    }
+
+    const rows = parseDelimitedRows(clean, delimiter);
+    return { delimiter, rows };
+}
+
+module.exports = {
+    decodeTextBuffer,
+    parseDelimitedText,
+    parseExcelBuffer
+};

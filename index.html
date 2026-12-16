@@ -1,0 +1,614 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light">
+    <title>ZenMailer</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="app-shell">
+        <header class="top-frame">
+            <div class="brand-mark" aria-hidden="true">Z</div>
+            <div class="window-title">ZenMailer <span>Desktop</span></div>
+            <div class="window-controls" aria-hidden="true"><i></i><i></i><i></i></div>
+        </header>
+
+        <nav class="menu-bar" aria-label="Application menu">
+            <button type="button" data-action="menu-file">File</button>
+            <button type="button" data-action="menu-edit">Edit</button>
+            <button type="button" data-action="menu-tools">Tools</button>
+            <button type="button" data-action="menu-help">Help</button>
+            <span class="menu-spacer"></span>
+            <span class="language-label">Language</span>
+            <select id="language-select" aria-label="Language"><option>English</option></select>
+        </nav>
+
+        <section class="toolbar" aria-label="Main actions">
+            <button class="tool-button" type="button" data-action="new-contact"><span class="tool-symbol">+</span><span>New contact</span></button>
+            <button class="tool-button" type="button" data-action="import"><span class="tool-symbol">⇧</span><span>Import data</span></button>
+            <span class="toolbar-divider"></span>
+            <button class="tool-button primary-tool" type="button" data-action="compose"><span class="tool-symbol">✉</span><span>Compose new</span></button>
+            <button class="tool-button start-tool" type="button" data-action="start"><span class="tool-symbol">▶</span><span>Start now</span></button>
+            <button class="tool-button stop-tool" type="button" data-action="stop" disabled><span class="tool-symbol">■</span><span>Stop now</span></button>
+            <span class="toolbar-divider"></span>
+            <button class="tool-button settings-tool" type="button" data-action="settings"><span class="tool-symbol">⚙</span><span>App settings</span></button>
+        </section>
+
+        <main class="workspace">
+            <aside class="sidebar">
+                <div class="sidebar-tabs" role="tablist" aria-label="Address book navigation">
+                    <button class="sidebar-tab active" id="category-tab" type="button" role="tab" aria-selected="true">Categories <span id="category-count">0</span></button>
+                    <button class="sidebar-tab" id="sender-tab" type="button" role="tab" aria-selected="false">Sender email <span class="sender-dot"></span></button>
+                </div>
+                <section id="category-list" class="category-list" aria-label="Contact categories"></section>
+                <section id="sender-panel" class="sender-panel" hidden>
+                    <p class="panel-kicker">ACTIVE SENDER</p>
+                    <strong id="sender-email">Not configured</strong>
+                    <p id="sender-host" class="muted-copy">Add SMTP details in App Settings.</p>
+                    <button class="text-action" type="button" data-action="settings">Configure sender <span>›</span></button>
+                </section>
+                <div class="sidebar-foot"><span class="status-pip"></span> Local address book</div>
+            </aside>
+
+            <section class="content-area">
+                <div class="address-section">
+                    <div class="section-heading">
+                        <div class="heading-title"><span class="heading-icon contact-icon">A</span><h1>Address book <span id="contact-count">0</span></h1></div>
+                        <div class="section-tools">
+                            <span id="eligibility-summary" class="eligibility-summary">0 opted-in</span>
+                            <label class="search-box"><span aria-hidden="true">⌕</span><input id="contact-search" type="search" placeholder="Search contacts" aria-label="Search contacts"></label>
+                        </div>
+                    </div>
+                    <div class="table-scroll contact-scroll">
+                        <table class="data-table contact-table">
+                            <thead><tr><th class="number-col">No.</th><th>Email</th><th>First name</th><th>Last name</th><th>Phone</th><th>Company</th><th>City</th><th>Address</th><th>Website</th><th>Fax</th><th>Subscribed on</th><th>Birthday</th><th>Facebook</th><th>Yahoo</th><th>Skype</th><th>MSN</th><th>Note</th><th>Category</th><th>Consent</th><th>Status</th><th class="action-col"></th></tr></thead>
+                            <tbody id="contacts-body"></tbody>
+                        </table>
+                        <div id="contacts-empty" class="empty-state"><span class="empty-mark">A</span><strong>Your address book is ready</strong><span>Add a contact or import a CSV to get started.</span></div>
+                    </div>
+                    <div class="table-foot"><span id="visible-contact-count">0 contacts</span><span>Campaigns only include active, opted-in contacts.</span></div>
+                </div>
+
+                <section class="campaign-section">
+                    <div class="section-heading campaign-heading">
+                        <div class="heading-title"><span class="heading-icon mail-icon">✉</span><h2>Campaigns <span id="campaign-count">0</span></h2></div>
+                        <div class="section-tools"><span class="tracking-note">Open tracking unavailable</span><button class="compact-action" type="button" data-action="compose">+ New campaign</button></div>
+                    </div>
+                    <div class="table-scroll campaign-scroll">
+                        <table class="data-table campaign-table">
+                            <thead><tr><th class="select-col"></th><th>Subject</th><th>Category</th><th>Recipients</th><th>Sent</th><th>Opened</th><th class="progress-col">Progress</th><th>Status</th></tr></thead>
+                            <tbody id="campaigns-body"></tbody>
+                        </table>
+                        <div id="campaigns-empty" class="empty-inline">Drafts and delivery results will appear here.</div>
+                    </div>
+                </section>
+            </section>
+        </main>
+
+        <footer class="status-bar">
+            <span class="status-brand"><span class="brand-mini">Z</span> ZenMailer Desktop</span>
+            <span>Total: <strong id="footer-total">0</strong></span>
+            <span>Sent: <strong id="footer-sent">0</strong></span>
+            <span>Failed: <strong id="footer-failed">0</strong></span>
+            <span class="footer-progress-label">Progress: <strong id="footer-progress">Idle</strong></span>
+            <span id="footer-message" class="footer-message">Ready</span>
+        </footer>
+    </div>
+
+    <dialog id="contact-dialog" class="app-dialog contact-dialog">
+        <form id="contact-form" method="dialog" novalidate>
+            <div class="um-modal-titlebar">
+                <div class="um-titlebar-left">
+                    <span class="um-window-icon" aria-hidden="true">@</span>
+                    <span id="contact-window-title">Add new contact</span>
+                </div>
+                <button class="um-window-close" type="button" data-close="contact-dialog" aria-label="Close">×</button>
+            </div>
+
+            <div class="um-header-bar">
+                <div class="um-header-brand">
+                    <span class="um-plus-badge" aria-hidden="true">+</span>
+                    <h2 id="contact-dialog-title">Add Contact</h2>
+                </div>
+                <div class="um-tabs" role="tablist" aria-label="Contact sections">
+                    <button id="contact-tab-btn-basic" class="um-tab active" type="button" role="tab" aria-selected="true" data-contact-tab="basic">Basic Information</button>
+                    <button id="contact-tab-btn-conversation" class="um-tab" type="button" role="tab" aria-selected="false" data-contact-tab="conversation">Conversation <span id="contact-conversation-count" class="um-tab-badge">0</span></button>
+                </div>
+                <div class="um-gear-wrap">
+                    <button id="contact-gear-btn" class="um-gear-btn" type="button" aria-label="Contact options" aria-expanded="false" title="Contact options">⚙</button>
+                    <div id="contact-gear-popover" class="um-gear-popover" hidden>
+                        <button id="gear-remove-contact-btn" class="um-gear-action um-gear-danger" type="button" disabled>
+                            <span aria-hidden="true">✕</span>
+                            <span>Remove contact</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <input id="contact-id" type="hidden">
+
+            <div id="contact-form-error" class="um-form-error" role="alert" hidden></div>
+
+            <div class="um-modal-body">
+                <section id="contact-tab-basic" class="um-tab-panel" role="tabpanel">
+                    <div class="um-grid">
+                        <div class="um-col">
+                            <label class="um-row">
+                                <span class="um-label um-label-required">Email</span>
+                                <input id="contact-email" class="um-input" type="email" required autocomplete="email">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">First Name</span>
+                                <input id="contact-first" class="um-input" type="text" autocomplete="given-name">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">Last Name</span>
+                                <input id="contact-last" class="um-input" type="text" autocomplete="family-name">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">Phone</span>
+                                <input id="contact-phone" class="um-input" type="tel" autocomplete="tel">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">Address</span>
+                                <input id="contact-address" class="um-input" type="text" autocomplete="street-address">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">City</span>
+                                <input id="contact-city" class="um-input" type="text" autocomplete="address-level2">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">Company</span>
+                                <input id="contact-company" class="um-input" type="text" autocomplete="organization">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">Website</span>
+                                <input id="contact-website" class="um-input" type="text" autocomplete="url">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">Fax</span>
+                                <input id="contact-fax" class="um-input" type="text">
+                            </label>
+                        </div>
+
+                        <div class="um-col">
+                            <div class="um-row">
+                                <label class="um-label" for="contact-subscribed-on">Subscribed on</label>
+                                <div class="um-date-box" id="subscribed-date-box">
+                                    <input id="contact-subscribed-enabled" class="um-date-check" type="checkbox" aria-label="Enable Subscribed on date">
+                                    <input id="contact-subscribed-on" class="um-date-input" type="datetime-local" disabled>
+                                </div>
+                            </div>
+                            <div class="um-row">
+                                <label class="um-label" for="contact-birthday">Birthday</label>
+                                <div class="um-date-box" id="birthday-date-box">
+                                    <input id="contact-birthday-enabled" class="um-date-check" type="checkbox" aria-label="Enable Birthday">
+                                    <input id="contact-birthday" class="um-date-input" type="date" disabled>
+                                </div>
+                            </div>
+                            <label class="um-row">
+                                <span class="um-label">Facebook</span>
+                                <input id="contact-facebook" class="um-input" type="text">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">Yahoo</span>
+                                <input id="contact-yahoo" class="um-input" type="text">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">Skype</span>
+                                <input id="contact-skype" class="um-input" type="text">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">MSN</span>
+                                <input id="contact-msn" class="um-input" type="text">
+                            </label>
+                            <label class="um-row um-note-row">
+                                <span class="um-label">Note</span>
+                                <textarea id="contact-note" class="um-textarea" rows="4"></textarea>
+                            </label>
+                        </div>
+                    </div>
+                </section>
+
+                <section id="contact-tab-conversation" class="um-tab-panel um-conversation-panel" role="tabpanel" hidden>
+                    <div class="um-conv-summary">
+                        <strong id="conv-contact-display">New contact</strong>
+                        <span id="conv-contact-sub">Campaign deliveries and interaction notes with this contact</span>
+                    </div>
+
+                    <div class="um-conv-composer">
+                        <div class="um-conv-composer-row">
+                            <select id="conv-direction" class="um-input">
+                                <option value="inbound">Inbound reply</option>
+                                <option value="note">Conversation note</option>
+                            </select>
+                            <input id="conv-subject" class="um-input" type="text" placeholder="Subject or topic">
+                            <button id="conv-add-btn" class="compact-action" type="button">+ Add entry</button>
+                        </div>
+                        <textarea id="conv-message" class="um-textarea" rows="2" placeholder="Write message or reply summary..."></textarea>
+                    </div>
+
+                    <div id="conv-timeline" class="um-conv-timeline"></div>
+                </section>
+            </div>
+
+            <div class="um-dialog-actions">
+                <button class="um-btn um-btn-cancel" type="button" data-close="contact-dialog">
+                    <span class="um-btn-icon um-icon-cancel" aria-hidden="true">✕</span>
+                    <span><u>C</u>ancel</span>
+                </button>
+                <button class="um-btn um-btn-ok" type="submit">
+                    <span class="um-btn-icon um-icon-ok" aria-hidden="true">✓</span>
+                    <span><u>O</u>K</span>
+                </button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="import-dialog" class="app-dialog import-dialog">
+        <form id="import-form" method="dialog" novalidate>
+            <div class="um-modal-titlebar import-titlebar">
+                <div class="um-titlebar-left">
+                    <span class="um-folder-icon" aria-hidden="true">+</span>
+                    <span>Import Data</span>
+                </div>
+                <button class="um-window-close" type="button" data-close="import-dialog" aria-label="Close">×</button>
+            </div>
+
+            <div id="import-form-error" class="um-form-error" role="alert" hidden></div>
+
+            <section id="import-step-1" class="import-step-1">
+                <p class="import-heading">Select File type to import</p>
+                <div class="import-radio-list" role="radiogroup" aria-label="Import source">
+                    <label class="import-radio-item">
+                        <input type="radio" name="import-source" value="excel" checked>
+                        <span>Import from Excel (.xls;xlsx)</span>
+                    </label>
+                    <label class="import-radio-item">
+                        <input type="radio" name="import-source" value="text">
+                        <span>Import from Text (.txt)</span>
+                    </label>
+                    <label class="import-radio-item">
+                        <input type="radio" name="import-source" value="clipboard">
+                        <span>Import from clipboard (or press Ctrl + V)</span>
+                    </label>
+                </div>
+
+                <div class="import-actions import-actions-step1">
+                    <button class="um-btn um-btn-cancel" type="button" data-close="import-dialog">
+                        <span class="um-btn-icon um-icon-cancel" aria-hidden="true">✕</span>
+                        <span><u>C</u>ancel</span>
+                    </button>
+                    <button id="import-next-btn" class="um-btn um-btn-next" type="button">
+                        <span class="um-btn-icon um-icon-next" aria-hidden="true">➜</span>
+                        <span><u>N</u>ext &gt;&gt;</span>
+                    </button>
+                </div>
+            </section>
+
+            <section id="import-step-2" class="import-step-2" hidden>
+                <div class="import-step2-bar">
+                    <div class="import-source-meta">
+                        <strong id="import-source-name">Import preview</strong>
+                        <span id="import-row-summary" class="import-row-summary">0 rows</span>
+                    </div>
+                    <div class="import-step2-controls">
+                        <label id="import-sheet-wrap" class="import-inline-control" hidden>
+                            <span>Sheet</span>
+                            <select id="import-sheet-select" class="um-input"></select>
+                        </label>
+                        <label id="import-delimiter-wrap" class="import-inline-control" hidden>
+                            <span>Delimiter</span>
+                            <select id="import-delimiter-select" class="um-input">
+                                <option value="auto">Auto-detect</option>
+                                <option value=",">Comma (,)</option>
+                                <option value="&#9;">Tab (\t)</option>
+                                <option value=";">Semicolon (;)</option>
+                                <option value="|">Pipe (|)</option>
+                                <option value="lines">Line by line</option>
+                            </select>
+                        </label>
+                    </div>
+                </div>
+
+                <div id="import-clipboard-wrap" class="import-clipboard-wrap" hidden>
+                    <label class="import-clipboard-label" for="import-clipboard-text">Pasted data (edit or press Ctrl + V to replace):</label>
+                    <textarea id="import-clipboard-text" class="um-textarea import-clipboard-textarea" rows="4" placeholder="Paste emails or rows here (e.g. john@example.com, John, Doe)"></textarea>
+                </div>
+
+                <div class="import-options-row">
+                    <label class="import-option-check">
+                        <input id="import-has-header" type="checkbox">
+                        <span>First row is column header</span>
+                    </label>
+                    <label class="import-option-check">
+                        <input id="import-default-consent" type="checkbox">
+                        <span>Mark contacts as opted-in (when no Consent column is mapped)</span>
+                    </label>
+                </div>
+
+                <div class="import-preview-scroll">
+                    <table id="import-preview-table" class="data-table import-preview-table">
+                        <thead id="import-preview-head"></thead>
+                        <tbody id="import-preview-body"></tbody>
+                    </table>
+                    <div id="import-preview-empty" class="import-preview-empty" hidden>No rows detected. Paste contacts or pick another file.</div>
+                </div>
+
+                <div class="import-actions import-actions-step2">
+                    <button class="um-btn um-btn-cancel" type="button" data-close="import-dialog">
+                        <span class="um-btn-icon um-icon-cancel" aria-hidden="true">✕</span>
+                        <span><u>C</u>ancel</span>
+                    </button>
+                    <div class="import-step2-right">
+                        <button id="import-back-btn" class="um-btn" type="button">&lt;&lt; <u>B</u>ack</button>
+                        <button id="import-commit-btn" class="um-btn um-btn-ok" type="submit">
+                            <span class="um-btn-icon um-icon-ok" aria-hidden="true">✓</span>
+                            <span><u>I</u>mport</span>
+                        </button>
+                    </div>
+                </div>
+            </section>
+        </form>
+    </dialog>
+
+    <dialog id="campaign-dialog" class="app-dialog compose-dialog">
+        <form id="campaign-form" method="dialog" novalidate>
+            <input id="campaign-id" type="hidden">
+
+            <div class="um-modal-titlebar compose-titlebar">
+                <div class="um-titlebar-left">
+                    <span class="um-compose-icon" aria-hidden="true">✉</span>
+                    <span>Compose Message</span>
+                </div>
+                <div class="compose-win-controls">
+                    <button id="compose-maximize-btn" class="compose-win-btn" type="button" title="Maximize / Restore" aria-label="Maximize">□</button>
+                    <button class="um-window-close" type="button" data-close="campaign-dialog" aria-label="Close">×</button>
+                </div>
+            </div>
+
+            <nav class="compose-menubar" aria-label="Compose menu">
+                <div class="compose-menu-group">
+                    <button class="compose-menu-trigger" type="button" data-compose-menu="file">File</button>
+                    <div class="compose-dropdown" data-compose-dropdown="file" hidden>
+                        <button type="button" data-compose-menu-action="new">New message</button>
+                        <button type="button" data-compose-menu-action="open-file">Load HTML / Text file...</button>
+                        <button type="button" data-compose-menu-action="export-file">Export HTML / Text...</button>
+                        <div class="compose-dropdown-sep"></div>
+                        <button type="button" data-compose-menu-action="save">Add to pending list</button>
+                        <button type="button" data-close="campaign-dialog">Close</button>
+                    </div>
+                </div>
+
+                <div class="compose-menu-group">
+                    <button class="compose-menu-trigger" type="button" data-compose-menu="edit">Edit</button>
+                    <div class="compose-dropdown" data-compose-dropdown="edit" hidden>
+                        <button type="button" data-compose-menu-action="undo">Undo</button>
+                        <button type="button" data-compose-menu-action="redo">Redo</button>
+                        <div class="compose-dropdown-sep"></div>
+                        <button type="button" data-compose-menu-action="cut">Cut</button>
+                        <button type="button" data-compose-menu-action="copy">Copy</button>
+                        <button type="button" data-compose-menu-action="paste">Paste</button>
+                        <button type="button" data-compose-menu-action="select-all">Select All</button>
+                        <div class="compose-dropdown-sep"></div>
+                        <button type="button" data-compose-menu-action="find-replace">Find &amp; Replace...</button>
+                        <button type="button" data-compose-menu-action="clear-format">Clear Formatting</button>
+                    </div>
+                </div>
+
+                <div class="compose-menu-group">
+                    <button class="compose-menu-trigger" type="button" data-compose-menu="table">Table</button>
+                    <div class="compose-dropdown" data-compose-dropdown="table" hidden>
+                        <button type="button" data-compose-menu-action="insert-table">Insert Table...</button>
+                        <div class="compose-dropdown-sep"></div>
+                        <button type="button" data-compose-menu-action="table-add-row">Add Row Below</button>
+                        <button type="button" data-compose-menu-action="table-add-col">Add Column Right</button>
+                        <button type="button" data-compose-menu-action="table-del-row">Delete Row</button>
+                        <button type="button" data-compose-menu-action="table-del-col">Delete Column</button>
+                    </div>
+                </div>
+
+                <div class="compose-menu-group">
+                    <button class="compose-menu-trigger" type="button" data-compose-menu="settings">Settings</button>
+                    <div class="compose-dropdown compose-settings-popover" data-compose-dropdown="settings" hidden>
+                        <div class="compose-popover-title">Campaign Settings</div>
+                        <label class="compose-popover-field">
+                            <span>Campaign name</span>
+                            <input id="campaign-name" class="um-input" type="text" placeholder="e.g. December update">
+                        </label>
+                        <label class="compose-popover-field">
+                            <span>Send to category</span>
+                            <select id="campaign-category" class="um-input"></select>
+                        </label>
+                        <p id="campaign-eligible-count" class="compose-eligible-note">Only contacts with explicit consent will be included.</p>
+                    </div>
+                </div>
+
+                <div class="compose-menu-group">
+                    <button class="compose-menu-trigger compose-menu-underline" type="button" data-compose-menu="template">Select Template</button>
+                    <div class="compose-dropdown" data-compose-dropdown="template" hidden>
+                        <button type="button" data-compose-template="newsletter">Newsletter Announcement</button>
+                        <button type="button" data-compose-template="promo">Product Promotion</button>
+                        <button type="button" data-compose-template="welcome">Welcome Email</button>
+                        <button type="button" data-compose-template="event">Event Invitation</button>
+                        <button type="button" data-compose-template="simple">Simple Clean Letter</button>
+                        <button type="button" data-compose-template="blank">Blank Canvas</button>
+                        <div class="compose-dropdown-sep"></div>
+                        <button type="button" data-compose-menu-action="open-file">Load Template from File...</button>
+                    </div>
+                </div>
+            </nav>
+
+            <div class="compose-header-fields">
+                <label class="compose-field-row" for="campaign-subject">
+                    <span class="compose-field-label">Subject</span>
+                    <input id="campaign-subject" class="compose-subject-input" type="text" required maxlength="180">
+                    <span class="compose-field-spacer" aria-hidden="true"></span>
+                </label>
+                <div class="compose-field-row compose-attach-row">
+                    <span class="compose-field-label">Attach File</span>
+                    <div id="campaign-attachments-box" class="compose-attach-box" aria-label="Attached files"></div>
+                    <div class="compose-attach-actions">
+                        <button id="compose-attach-btn" class="compose-attach-icon-btn" type="button" title="Attach file(s)" aria-label="Attach file">✎</button>
+                        <button id="compose-clear-attach-btn" class="compose-attach-clear-btn" type="button" title="Remove attachments" aria-label="Remove attachments">✕</button>
+                    </div>
+                </div>
+            </div>
+
+            <div id="campaign-form-error" class="um-form-error" role="alert" hidden></div>
+
+            <div class="compose-toolbar-wrap">
+                <div class="compose-toolbar" role="toolbar" aria-label="Message formatting">
+                    <select id="compose-font-family" class="compose-tb-select compose-font-select" aria-label="Font family" title="Font">
+                        <option value="Times New Roman" selected>Times New Roman</option>
+                        <option value="Arial">Arial</option>
+                        <option value="Calibri">Calibri</option>
+                        <option value="Georgia">Georgia</option>
+                        <option value="Helvetica">Helvetica</option>
+                        <option value="Segoe UI">Segoe UI</option>
+                        <option value="Tahoma">Tahoma</option>
+                        <option value="Trebuchet MS">Trebuchet MS</option>
+                        <option value="Verdana">Verdana</option>
+                        <option value="Courier New">Courier New</option>
+                    </select>
+                    <select id="compose-font-size" class="compose-tb-select compose-size-select" aria-label="Font size" title="Font size">
+                        <option value="1">1</option>
+                        <option value="2">2</option>
+                        <option value="3" selected>3</option>
+                        <option value="4">4</option>
+                        <option value="5">5</option>
+                        <option value="6">6</option>
+                        <option value="7">7</option>
+                    </select>
+                    <select id="compose-tag-select" class="compose-tb-select compose-tag-select" aria-label="Insert personalization tag" title="Insert tag">
+                        <option value="">Tags</option>
+                        <option value="{Email}">{Email}</option>
+                        <option value="{FirstName}">{FirstName}</option>
+                        <option value="{LastName}">{LastName}</option>
+                        <option value="{FullName}">{FullName}</option>
+                        <option value="{Company}">{Company}</option>
+                        <option value="{City}">{City}</option>
+                        <option value="{Phone}">{Phone}</option>
+                        <option value="{Website}">{Website}</option>
+                    </select>
+
+                    <span class="compose-tb-sep" aria-hidden="true"></span>
+
+                    <button class="compose-tb-btn" type="button" data-cmd="bold" title="Bold (Ctrl+B)"><b>B</b></button>
+                    <button class="compose-tb-btn" type="button" data-cmd="italic" title="Italic (Ctrl+I)"><i>I</i></button>
+                    <button class="compose-tb-btn" type="button" data-cmd="underline" title="Underline (Ctrl+U)"><u>U</u></button>
+
+                    <span class="compose-tb-sep" aria-hidden="true"></span>
+
+                    <button class="compose-tb-btn" type="button" data-cmd="justifyLeft" title="Align Left">≡</button>
+                    <button class="compose-tb-btn" type="button" data-cmd="justifyCenter" title="Center">≣</button>
+                    <button class="compose-tb-btn" type="button" data-cmd="justifyRight" title="Align Right">⫸</button>
+
+                    <span class="compose-tb-sep" aria-hidden="true"></span>
+
+                    <button class="compose-tb-btn" type="button" data-cmd="insertUnorderedList" title="Bulleted List">•≡</button>
+
+                    <div class="compose-color-wrap">
+                        <button id="compose-color-btn" class="compose-tb-btn compose-color-btn" type="button" title="Text Color">
+                            <span class="compose-color-letter">A</span>
+                            <span id="compose-color-bar" class="compose-color-bar"></span>
+                        </button>
+                        <input id="compose-color-input" class="compose-color-native" type="color" value="#1f252d" aria-label="Pick text color">
+                    </div>
+
+                    <span class="compose-tb-sep" aria-hidden="true"></span>
+
+                    <button id="compose-link-btn" class="compose-tb-btn" type="button" title="Insert Hyperlink">🌐</button>
+                    <button id="compose-unlink-btn" class="compose-tb-btn" type="button" title="Remove Hyperlink">⛓</button>
+                    <button id="compose-image-btn" class="compose-tb-btn" type="button" title="Insert Image">🖼</button>
+                    <button id="compose-clear-format-btn" class="compose-tb-btn" type="button" title="Clear Formatting">🧹</button>
+
+                    <button id="compose-spellcheck-btn" class="compose-tb-btn compose-spell-btn active" type="button" title="Toggle Spellcheck" aria-pressed="true">A✓</button>
+                </div>
+
+                <div id="compose-find-bar" class="compose-inline-bar" hidden>
+                    <input id="compose-find-input" class="um-input" type="text" placeholder="Find text...">
+                    <input id="compose-replace-input" class="um-input" type="text" placeholder="Replace with...">
+                    <button id="compose-replace-one-btn" class="compact-action" type="button">Replace</button>
+                    <button id="compose-replace-all-btn" class="compact-action" type="button">Replace all</button>
+                    <button id="compose-find-close-btn" class="um-custom-remove" type="button" aria-label="Close find">×</button>
+                </div>
+
+                <div id="compose-link-popover" class="compose-inline-bar" hidden>
+                    <input id="compose-link-url" class="um-input" type="url" placeholder="https://example.com">
+                    <input id="compose-link-text" class="um-input" type="text" placeholder="Display text (optional)">
+                    <button id="compose-link-apply-btn" class="compact-action" type="button">Insert Link</button>
+                    <button id="compose-link-cancel-btn" class="um-custom-remove" type="button" aria-label="Cancel link">×</button>
+                </div>
+
+                <div id="compose-table-popover" class="compose-inline-bar" hidden>
+                    <label class="compose-mini-label">Rows <input id="compose-table-rows" class="um-input" type="number" min="1" max="20" value="3"></label>
+                    <label class="compose-mini-label">Cols <input id="compose-table-cols" class="um-input" type="number" min="1" max="12" value="3"></label>
+                    <label class="import-option-check"><input id="compose-table-header" type="checkbox" checked><span>Header row</span></label>
+                    <button id="compose-table-apply-btn" class="compact-action" type="button">Insert Table</button>
+                    <button id="compose-table-cancel-btn" class="um-custom-remove" type="button" aria-label="Cancel table">×</button>
+                </div>
+            </div>
+
+            <div class="compose-editor-area">
+                <div id="compose-design-editor" class="compose-design-editor" contenteditable="true" spellcheck="true" role="textbox" aria-multiline="true" aria-label="Design mode email editor"></div>
+                <textarea id="compose-html-editor" class="compose-code-editor" spellcheck="false" aria-label="HTML code editor" placeholder="Write or paste raw HTML code here... (switches to Design mode to view rendered output)" hidden></textarea>
+                <textarea id="compose-text-editor" class="compose-text-editor" spellcheck="true" aria-label="Plain text only editor" placeholder="Write plain text message here (no HTML formatting)..." hidden></textarea>
+            </div>
+
+            <div class="compose-status-strip">
+                <div class="compose-modes" role="tablist" aria-label="Editor modes">
+                    <button id="compose-mode-design" class="compose-mode-btn active" type="button" role="tab" aria-selected="true" data-compose-mode="design">Design mode <span aria-hidden="true">🖹</span></button>
+                    <button id="compose-mode-html" class="compose-mode-btn" type="button" role="tab" aria-selected="false" data-compose-mode="html">HTML code <span aria-hidden="true">&lt;/&gt;</span></button>
+                    <button id="compose-mode-text" class="compose-mode-btn" type="button" role="tab" aria-selected="false" data-compose-mode="text">Text only <span aria-hidden="true">☰</span></button>
+                </div>
+                <div class="compose-tip">
+                    <span class="compose-tip-bulb" aria-hidden="true">💡</span>
+                    <button id="compose-tip-template-btn" class="compose-tip-link" type="button">You can select a HTML email template by click on 'Select Template' menu.</button>
+                </div>
+            </div>
+
+            <div class="compose-footer">
+                <button class="um-btn um-btn-cancel" type="button" data-close="campaign-dialog">
+                    <span class="um-btn-icon um-icon-cancel" aria-hidden="true">✕</span>
+                    <span><u>C</u>ancel</span>
+                </button>
+                <div class="compose-split-wrap">
+                    <button id="compose-save-btn" class="um-btn compose-split-main" type="submit">
+                        <span class="um-btn-icon um-icon-ok" aria-hidden="true">+</span>
+                        <span><u>A</u>dd to pending list</span>
+                    </button>
+                    <button id="compose-save-menu-btn" class="um-btn compose-split-arrow" type="button" aria-label="More send options" aria-expanded="false">▾</button>
+                    <div id="compose-save-dropdown" class="compose-save-dropdown" hidden>
+                        <button type="button" data-compose-save-option="pending">Add to pending list</button>
+                        <button type="button" data-compose-save-option="send-now">Save &amp; Start sending now</button>
+                    </div>
+                </div>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="settings-dialog" class="app-dialog settings-dialog">
+        <form id="settings-form" method="dialog">
+            <div class="dialog-header"><div><p class="dialog-eyebrow">DELIVERY CONFIGURATION</p><h2>App settings</h2></div><button class="dialog-close" type="button" data-close="settings-dialog" aria-label="Close">×</button></div>
+            <div class="form-grid">
+                <label class="field field-wide">Sender name<input id="setting-name" type="text" autocomplete="name"></label>
+                <label class="field field-wide">Sender email<input id="setting-email" type="email" required autocomplete="email"></label>
+                <label class="field field-wide">SMTP host<input id="setting-host" type="text" placeholder="smtp.example.com" required></label>
+                <label class="field">Port<input id="setting-port" type="number" min="1" max="65535" value="587" required></label>
+                <label class="field">Security<select id="setting-secure"><option value="false">STARTTLS / Auto (587)</option><option value="true">Implicit TLS (465)</option></select></label>
+                <label class="field field-wide">SMTP username<input id="setting-username" type="text" autocomplete="username" required></label>
+                <label class="field field-wide">SMTP password<input id="setting-password" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved password"></label>
+            </div>
+            <p class="settings-note">Credentials are encrypted with Windows secure storage. Send only to contacts who explicitly opted in.</p>
+            <div id="smtp-result" class="smtp-result" role="status"></div>
+            <div class="dialog-actions settings-actions"><button class="button-secondary" type="button" data-close="settings-dialog">Cancel</button><button id="test-smtp" class="button-outline" type="button">Test SMTP</button><button class="button-primary" type="submit">Save settings</button></div>
+        </form>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="renderer.js"></script>
+</body>
+</html>

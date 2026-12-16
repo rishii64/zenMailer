@@ -1,0 +1,27 @@
+{
+  "name": "zenmailer-desktop",
+  "version": "1.0.0",
+  "description": "A local-first desktop email campaign manager",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "nodemon --watch main.js --watch preload.js --watch renderer.js --watch domain.js --exec \"electron .\"",
+    "test": "node --test"
+  },
+  "keywords": [],
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "nodemon": "^3.1.14"
+  },
+  "overrides": {
+    "nodemon": {
+      "minimatch": "^11.0.8"
+    }
+  },
+  "dependencies": {
+    "nodemailer": "^10.6.7",
+    "npm": "^12.2.3"
+  }
+}
