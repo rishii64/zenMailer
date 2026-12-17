@@ -299,13 +299,35 @@ function updateFooter() {
     elements.stopButton.disabled = !state.campaigns.some((campaign) => campaign.status === 'sending');
 }
 
+function configuredActiveSenders(settings = state.settings) {
+    const autoConfig = ['free', 'custom', 'all'].includes(settings?.autoConfig) ? settings.autoConfig : 'free';
+    const profiles = Array.isArray(settings?.smtpProfiles) ? settings.smtpProfiles : [];
+    return profiles.filter((p) =>
+        (autoConfig === 'all' || p.kind === autoConfig)
+        && p.enabled !== false
+        && p.disabled !== true
+        && p.host
+        && p.email
+        && (p.username || p.email)
+        && (p.hasPassword || p.password)
+    );
+}
+
 function renderSender() {
-    const email = state.settings.email || '';
+    const readySenders = configuredActiveSenders();
+    const primary = readySenders[0];
+    const email = primary?.email || state.settings.email || '';
+    const host = primary?.host || state.settings.host || '';
+    const port = primary?.port || state.settings.port || 587;
     document.querySelector('#sender-email').textContent = email || 'Not configured';
-    document.querySelector('#sender-host').textContent = email
-        ? `${state.settings.host || 'SMTP host missing'} · port ${state.settings.port || 587}`
-        : 'Add SMTP details in App Settings.';
-    document.querySelector('.sender-dot').style.background = email && state.settings.host ? '#63a36f' : '#98a39c';
+    if (readySenders.length > 1) {
+        document.querySelector('#sender-host').textContent = `${host} · ${readySenders.length} active senders`;
+    } else {
+        document.querySelector('#sender-host').textContent = email
+            ? `${host || 'SMTP host missing'} · port ${port}`
+            : 'Add SMTP details in App Settings.';
+    }
+    document.querySelector('.sender-dot').style.background = email && host ? '#63a36f' : '#98a39c';
 }
 
 function renderAll() {
@@ -349,17 +371,20 @@ function campaignEntriesForEmail(email) {
     if (!target) return [];
     const items = [];
     for (const campaign of state.campaigns) {
-        const result = (campaign.results || []).find((entry) => String(entry.email || '').toLowerCase() === target);
-        if (result) {
+        const matches = (campaign.results || []).filter((entry) => String(entry.email || '').toLowerCase() === target);
+        matches.forEach((result, idx) => {
+            const fromLabel = result.from ? ` (from ${result.from})` : '';
             items.push({
-                id: `camp-${campaign.id}`,
+                id: `camp-${campaign.id}-${idx}`,
                 timestamp: campaign.finishedAt || campaign.startedAt || campaign.updatedAt || '',
                 kind: result.status === 'sent' ? 'Campaign sent' : 'Delivery failed',
                 statusClass: result.status === 'sent' ? 'is-sent' : 'is-failed',
                 subject: campaign.subject || campaign.name || 'Campaign',
-                message: result.error ? `Error: ${result.error}` : `Delivered via "${campaign.name || campaign.subject}"`
+                message: result.error
+                    ? `Error${fromLabel}: ${result.error}`
+                    : `Delivered via "${campaign.name || campaign.subject}"${fromLabel}`
             });
-        }
+        });
     }
     return items;
 }
@@ -870,19 +895,27 @@ function switchSettingsTab(tabName) {
     });
 }
 
+const BUILT_IN_FREE_IDS = new Set(['free-google', 'free-yahoo', 'free-hotmail']);
+const FREE_PROVIDER_TEMPLATES = {
+    gmail: { provider: 'gmail', label: 'Gmail', host: 'smtp.gmail.com', port: 587, secure: false },
+    yahoo: { provider: 'yahoo', label: 'Yahoo', host: 'smtp.mail.yahoo.com', port: 465, secure: true },
+    hotmail: { provider: 'hotmail', label: 'Hotmail', host: 'smtp-mail.outlook.com', port: 587, secure: false }
+};
+
 function defaultSmtpDraftFromSettings(settings = {}) {
     const fallbackProfiles = [
-        { id: 'free-google', kind: 'free', label: 'Gmail', senderName: '', email: '', host: 'smtp.gmail.com', port: 587, secure: false, username: '', password: '', hasPassword: false, enabled: true, disabled: false },
-        { id: 'free-yahoo', kind: 'free', label: 'Yahoo', senderName: '', email: '', host: 'smtp.mail.yahoo.com', port: 465, secure: true, username: '', password: '', hasPassword: false, enabled: true, disabled: false },
-        { id: 'free-hotmail', kind: 'free', label: 'Hotmail', senderName: '', email: '', host: 'smtp-mail.outlook.com', port: 587, secure: false, username: '', password: '', hasPassword: false, enabled: true, disabled: false }
+        { id: 'free-google', provider: 'gmail', kind: 'free', label: 'Gmail', senderName: '', email: '', host: 'smtp.gmail.com', port: 587, secure: false, username: '', password: '', hasPassword: false, enabled: true, disabled: false },
+        { id: 'free-yahoo', provider: 'yahoo', kind: 'free', label: 'Yahoo', senderName: '', email: '', host: 'smtp.mail.yahoo.com', port: 465, secure: true, username: '', password: '', hasPassword: false, enabled: true, disabled: false },
+        { id: 'free-hotmail', provider: 'hotmail', kind: 'free', label: 'Hotmail', senderName: '', email: '', host: 'smtp-mail.outlook.com', port: 587, secure: false, username: '', password: '', hasPassword: false, enabled: true, disabled: false }
     ];
     const profiles = Array.isArray(settings.smtpProfiles) && settings.smtpProfiles.length
         ? settings.smtpProfiles.map((p) => ({ ...p, password: '' }))
         : fallbackProfiles;
-    const autoConfig = settings.autoConfig === 'custom' ? 'custom' : 'free';
+    const autoConfig = ['free', 'custom', 'all'].includes(settings.autoConfig) ? settings.autoConfig : 'free';
     return {
         autoConfig,
-        activeProfileId: settings.activeProfileId || profiles.find((p) => p.kind === autoConfig)?.id || profiles[0].id,
+        deliveryMode: settings.deliveryMode === 'rotate' ? 'rotate' : 'serial-all',
+        activeProfileId: settings.activeProfileId || profiles.find((p) => autoConfig === 'all' || p.kind === autoConfig)?.id || profiles[0].id,
         connections: Number(settings.connections) || 3,
         waitBeforeSending: Number(settings.waitBeforeSending) || 0,
         retryOnError: Number(settings.retryOnError) || 0,
@@ -900,7 +933,7 @@ function activeDraftProfile() {
     const draft = state.settingsDraft;
     if (!draft) return null;
     return draft.smtpProfiles.find((p) => p.id === draft.activeProfileId)
-        || draft.smtpProfiles.find((p) => p.kind === draft.autoConfig)
+        || draft.smtpProfiles.find((p) => draft.autoConfig === 'all' || p.kind === draft.autoConfig)
         || draft.smtpProfiles[0]
         || null;
 }
@@ -908,8 +941,12 @@ function activeDraftProfile() {
 function syncProfileEditorToDraft() {
     const profile = activeDraftProfile();
     if (!profile) return;
+    const canRename = !BUILT_IN_FREE_IDS.has(profile.id);
+    if (canRename) {
+        const fallbackLabel = profile.kind === 'custom' ? 'Custom SMTP' : (FREE_PROVIDER_TEMPLATES[profile.provider]?.label || 'SMTP');
+        profile.label = document.querySelector('#setting-profile-label').value.trim() || fallbackLabel;
+    }
     if (profile.kind === 'custom') {
-        profile.label = document.querySelector('#setting-profile-label').value.trim() || 'Custom SMTP';
         profile.host = document.querySelector('#setting-host').value.trim();
         profile.port = Number(document.querySelector('#setting-port').value) || 587;
         profile.secure = document.querySelector('#setting-secure').value === 'true';
@@ -935,7 +972,7 @@ function syncProfileEditorToDraft() {
 function activeSmtpCount(draft = state.settingsDraft) {
     if (!draft) return 0;
     return draft.smtpProfiles.filter((p) =>
-        p.kind === draft.autoConfig
+        (draft.autoConfig === 'all' || p.kind === draft.autoConfig)
         && p.enabled !== false
         && p.disabled !== true
     ).length;
@@ -957,13 +994,14 @@ function renderSmtpProfileEditor() {
     }
     editorEl.hidden = false;
     const isCustom = profile.kind === 'custom';
+    const isRemovable = !BUILT_IN_FREE_IDS.has(profile.id);
     document.querySelector('#setting-profile-heading').textContent = profile.label || profile.host || 'SMTP Account';
     document.querySelector('#setting-profile-badge').textContent = isCustom ? 'Custom' : 'Free';
-    document.querySelector('#setting-remove-custom-btn').hidden = !isCustom;
+    document.querySelector('#setting-remove-custom-btn').hidden = !isRemovable;
 
     const labelInput = document.querySelector('#setting-profile-label');
     labelInput.value = profile.label || '';
-    labelInput.readOnly = !isCustom;
+    labelInput.readOnly = !isRemovable;
 
     document.querySelector('#setting-name').value = profile.senderName || '';
     document.querySelector('#setting-email').value = profile.email || '';
@@ -986,12 +1024,14 @@ function renderSmtpProfileEditor() {
 function renderSmtpProfileList() {
     const draft = state.settingsDraft;
     if (!draft) return;
-    const isCustomMode = draft.autoConfig === 'custom';
-    document.querySelector('#smtp-mode-caption').textContent = isCustomMode
+    const caption = draft.autoConfig === 'custom'
         ? 'Custom SMTP servers (add one or more custom SMTP accounts)'
-        : 'Free SMTP presets: Gmail, Yahoo & Hotmail';
+        : (draft.autoConfig === 'all'
+            ? 'All enabled SMTP accounts send serially to each opted-in recipient'
+            : 'Free SMTP presets: Gmail, Yahoo & Hotmail (add extra accounts anytime)');
+    document.querySelector('#smtp-mode-caption').textContent = caption;
 
-    const visible = draft.smtpProfiles.filter((p) => p.kind === draft.autoConfig);
+    const visible = draft.smtpProfiles.filter((p) => draft.autoConfig === 'all' || p.kind === draft.autoConfig);
     if (visible.length > 0 && !visible.some((p) => p.id === draft.activeProfileId)) {
         draft.activeProfileId = visible[0].id;
     }
@@ -1024,31 +1064,74 @@ function renderSmtpProfileList() {
     renderSmtpProfileEditor();
 }
 
-function addCustomSmtpProfile() {
+function addSmtpProfile(requestedProvider = null) {
     if (!state.settingsDraft) return;
     syncProfileEditorToDraft();
-    const count = state.settingsDraft.smtpProfiles.filter((p) => p.kind === 'custom').length + 1;
-    const newProfile = {
-        id: `custom-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
-        kind: 'custom',
-        label: `Custom SMTP ${count}`,
-        senderName: '',
-        email: '',
-        host: '',
-        port: 587,
-        secure: false,
-        username: '',
-        password: '',
-        hasPassword: false,
-        enabled: true,
-        disabled: false
-    };
+    const providerKey = requestedProvider || document.querySelector('#setting-add-provider')?.value || 'custom';
+    const isCustom = providerKey === 'custom';
+
+    let newProfile;
+    if (isCustom) {
+        const count = state.settingsDraft.smtpProfiles.filter((p) => p.kind === 'custom').length + 1;
+        newProfile = {
+            id: `custom-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+            provider: 'custom',
+            kind: 'custom',
+            label: `Custom SMTP ${count}`,
+            senderName: '',
+            email: '',
+            host: '',
+            port: 587,
+            secure: false,
+            username: '',
+            password: '',
+            hasPassword: false,
+            enabled: true,
+            disabled: false
+        };
+        if (state.settingsDraft.autoConfig === 'free') {
+            state.settingsDraft.autoConfig = 'custom';
+            document.querySelector('#setting-auto-config').value = 'custom';
+        }
+    } else {
+        const tpl = FREE_PROVIDER_TEMPLATES[providerKey] || FREE_PROVIDER_TEMPLATES.gmail;
+        const count = state.settingsDraft.smtpProfiles.filter((p) => p.provider === tpl.provider).length + 1;
+        newProfile = {
+            id: `free-${tpl.provider}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+            provider: tpl.provider,
+            kind: 'free',
+            label: `${tpl.label} ${count}`,
+            senderName: '',
+            email: '',
+            host: tpl.host,
+            port: tpl.port,
+            secure: tpl.secure,
+            username: '',
+            password: '',
+            hasPassword: false,
+            enabled: true,
+            disabled: false
+        };
+        if (state.settingsDraft.autoConfig === 'custom') {
+            state.settingsDraft.autoConfig = 'free';
+            document.querySelector('#setting-auto-config').value = 'free';
+        }
+    }
+
     state.settingsDraft.smtpProfiles.push(newProfile);
-    state.settingsDraft.autoConfig = 'custom';
     state.settingsDraft.activeProfileId = newProfile.id;
-    document.querySelector('#setting-auto-config').value = 'custom';
     renderSmtpProfileList();
     document.querySelector('#setting-profile-label').focus();
+}
+
+function syncRotateInputState() {
+    const mode = document.querySelector('#setting-delivery-mode').value;
+    const rotateInput = document.querySelector('#setting-rotate-per-smtp');
+    const isRotate = mode === 'rotate';
+    rotateInput.disabled = !isRotate;
+    rotateInput.title = isRotate
+        ? 'Number of emails sent per SMTP before rotating to the next sender'
+        : 'Switch Delivery Mode to Rotate to customize rotation interval';
 }
 
 function openSettings() {
@@ -1057,9 +1140,11 @@ function openSettings() {
 
     switchSettingsTab('general');
     document.querySelector('#setting-auto-config').value = draft.autoConfig;
+    document.querySelector('#setting-delivery-mode').value = draft.deliveryMode;
     document.querySelector('#setting-wait-seconds').value = String(draft.waitBeforeSending);
     document.querySelector('#setting-retry-count').value = String(draft.retryOnError);
     document.querySelector('#setting-rotate-per-smtp').value = String(draft.rotatePerSmtp);
+    syncRotateInputState();
     document.querySelector('#setting-limit-min').value = String(draft.sendingLimitPerMin);
     document.querySelector('#setting-limit-hour').value = String(draft.sendingLimitPerHour);
     document.querySelector('#setting-auto-disable').value = String(draft.autoDisableSmtp);
@@ -1083,8 +1168,10 @@ function openSettings() {
 function settingsFromForm() {
     syncProfileEditorToDraft();
     const draft = state.settingsDraft || defaultSmtpDraftFromSettings(state.settings);
+    const selectedAutoConfig = document.querySelector('#setting-auto-config').value;
     return {
-        autoConfig: document.querySelector('#setting-auto-config').value === 'custom' ? 'custom' : 'free',
+        autoConfig: ['free', 'custom', 'all'].includes(selectedAutoConfig) ? selectedAutoConfig : 'free',
+        deliveryMode: document.querySelector('#setting-delivery-mode').value === 'rotate' ? 'rotate' : 'serial-all',
         activeProfileId: draft.activeProfileId,
         connections: activeSmtpCount(draft),
         waitBeforeSending: Number(document.querySelector('#setting-wait-seconds').value) || 0,
@@ -1144,14 +1231,6 @@ function effectiveCampaignRecipientsClient(campaign) {
     const settingsAuto = state.settings?.defaultAutoSettings || {};
     const auto = { ...settingsAuto, ...(campaign?.autoSettings || {}) };
     let recipients = filterCampaignRecipients(campaign);
-    if (auto.skipPreviouslySent) {
-        const alreadySent = new Set(
-            (campaign.results || [])
-                .filter((entry) => entry && entry.status === 'sent')
-                .map((entry) => String(entry.email || '').trim().toLowerCase())
-        );
-        recipients = recipients.filter((contact) => !alreadySent.has(String(contact.email || '').trim().toLowerCase()));
-    }
     const maxRecipients = Math.max(0, Number(auto.maxRecipients) || 0);
     if (maxRecipients > 0) {
         recipients = recipients.slice(0, maxRecipients);
@@ -1170,7 +1249,17 @@ async function startCampaignById(campaignId) {
         showMessage('No active, opted-in contacts match this campaign and its filter settings.', true);
         return;
     }
-    const confirmed = window.confirm(`Send “${campaign.subject}” to ${recipients.length} opted-in contact${recipients.length === 1 ? '' : 's'}?`);
+    const sendersCount = Math.max(1, configuredActiveSenders().length);
+    const deliveryMode = state.settings?.deliveryMode === 'rotate' ? 'rotate' : 'serial-all';
+    const rotateEvery = Math.max(1, Number(state.settings?.rotatePerSmtp ?? 1) || 1);
+    const totalEmails = deliveryMode === 'rotate' ? recipients.length : recipients.length * sendersCount;
+    let promptText = `Send “${campaign.subject}” to ${recipients.length} opted-in contact${recipients.length === 1 ? '' : 's'}?`;
+    if (sendersCount > 1) {
+        promptText = deliveryMode === 'rotate'
+            ? `Send “${campaign.subject}” to ${recipients.length} opted-in contact${recipients.length === 1 ? '' : 's'} (rotating across ${sendersCount} active senders every ${rotateEvery} email${rotateEvery === 1 ? '' : 's'})?`
+            : `Send “${campaign.subject}” to ${recipients.length} opted-in contact${recipients.length === 1 ? '' : 's'} from ${sendersCount} active senders serially (${totalEmails} emails total)?`;
+    }
+    const confirmed = window.confirm(promptText);
     if (!confirmed) return;
     try {
         await api.startCampaign(campaign.id);
@@ -1830,6 +1919,7 @@ function renderCampaignReport(campaign) {
 
     tbody.innerHTML = filtered.map((entry, idx) => `<tr>
         <td>${String(idx + 1).padStart(2, '0')}</td>
+        <td title="${escapeHtml(entry.from || '—')}">${escapeHtml(entry.from || '—')}</td>
         <td class="email-cell" title="${escapeHtml(entry.email)}">${escapeHtml(entry.email)}</td>
         <td class="${entry.status === 'sent' ? 'consent-yes' : 'consent-no'}">${escapeHtml(entry.status)}</td>
         <td title="${escapeHtml(entry.error || 'Delivered')}">${escapeHtml(entry.error || 'Delivered')}</td>
@@ -2590,19 +2680,26 @@ document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
     });
 });
 
+document.querySelector('#setting-delivery-mode').addEventListener('change', () => {
+    if (!state.settingsDraft) return;
+    state.settingsDraft.deliveryMode = document.querySelector('#setting-delivery-mode').value === 'rotate' ? 'rotate' : 'serial-all';
+    syncRotateInputState();
+});
+
 document.querySelector('#setting-auto-config').addEventListener('change', (event) => {
     if (!state.settingsDraft) return;
     syncProfileEditorToDraft();
-    state.settingsDraft.autoConfig = event.target.value === 'custom' ? 'custom' : 'free';
+    const val = event.target.value;
+    state.settingsDraft.autoConfig = ['free', 'custom', 'all'].includes(val) ? val : 'free';
     const hasCustom = state.settingsDraft.smtpProfiles.some((p) => p.kind === 'custom');
     if (state.settingsDraft.autoConfig === 'custom' && !hasCustom) {
-        addCustomSmtpProfile();
+        addSmtpProfile('custom');
         return;
     }
     renderSmtpProfileList();
 });
 
-document.querySelector('#setting-add-custom-btn').addEventListener('click', addCustomSmtpProfile);
+document.querySelector('#setting-add-custom-btn').addEventListener('click', () => addSmtpProfile());
 
 document.querySelector('#setting-profile-list').addEventListener('click', (event) => {
     const card = event.target.closest('[data-smtp-profile]');
@@ -2615,11 +2712,11 @@ document.querySelector('#setting-profile-list').addEventListener('click', (event
 document.querySelector('#setting-remove-custom-btn').addEventListener('click', () => {
     const draft = state.settingsDraft;
     const profile = activeDraftProfile();
-    if (!draft || !profile || profile.kind !== 'custom') return;
+    if (!draft || !profile || BUILT_IN_FREE_IDS.has(profile.id)) return;
     draft.smtpProfiles = draft.smtpProfiles.filter((p) => p.id !== profile.id);
-    const nextCustom = draft.smtpProfiles.find((p) => p.kind === 'custom');
-    if (nextCustom) {
-        draft.activeProfileId = nextCustom.id;
+    const nextMatch = draft.smtpProfiles.find((p) => draft.autoConfig === 'all' || p.kind === draft.autoConfig);
+    if (nextMatch) {
+        draft.activeProfileId = nextMatch.id;
     } else {
         draft.autoConfig = 'free';
         document.querySelector('#setting-auto-config').value = 'free';

@@ -351,24 +351,95 @@ function filterRecipients(contacts, campaign = {}) {
     });
 }
 
-async function sendSequentially(recipients, options) {
+function buildSerialDeliveryQueue(recipients, senders, options = {}) {
+    const queue = [];
+    const skipPreviouslySent = options.skipPreviouslySent === true;
+    const sentPairs = new Set();
+    const sentRecipientsLegacy = new Set();
+
+    if (skipPreviouslySent && Array.isArray(options.previousResults)) {
+        for (const entry of options.previousResults) {
+            if (!entry || entry.status !== 'sent') continue;
+            const toEmail = String(entry.email || '').trim().toLowerCase();
+            const fromEmail = String(entry.from || '').trim().toLowerCase();
+            if (fromEmail) sentPairs.add(`${toEmail}::${fromEmail}`);
+            else if (toEmail) sentRecipientsLegacy.add(toEmail);
+        }
+    }
+
+    for (const recipient of recipients) {
+        const toEmail = String(recipient?.email || '').trim().toLowerCase();
+        for (const sender of senders) {
+            const fromEmail = String(sender?.email || sender?.profile?.email || '').trim().toLowerCase();
+            if (skipPreviouslySent && (sentPairs.has(`${toEmail}::${fromEmail}`) || sentRecipientsLegacy.has(toEmail))) {
+                continue;
+            }
+            queue.push({ recipient, sender });
+        }
+    }
+    return queue;
+}
+
+function buildDeliveryQueue(recipients, senders, options = {}) {
+    if (!Array.isArray(recipients) || !Array.isArray(senders) || senders.length === 0) return [];
+    const mode = options.mode === 'rotate' ? 'rotate' : 'serial-all';
+    if (mode === 'serial-all') {
+        return buildSerialDeliveryQueue(recipients, senders, options);
+    }
+
+    const rotatePerSmtp = Math.max(1, Math.floor(Number(options.rotatePerSmtp ?? 1) || 1));
+    const skipPreviouslySent = options.skipPreviouslySent === true;
+    const sentRecipients = new Set();
+    if (skipPreviouslySent && Array.isArray(options.previousResults)) {
+        for (const entry of options.previousResults) {
+            if (entry && entry.status === 'sent' && entry.email) {
+                sentRecipients.add(String(entry.email).trim().toLowerCase());
+            }
+        }
+    }
+
+    const activeRecipients = skipPreviouslySent
+        ? recipients.filter((recipient) => !sentRecipients.has(String(recipient?.email || '').trim().toLowerCase()))
+        : recipients;
+
+    return activeRecipients.map((recipient, index) => ({
+        recipient,
+        sender: senders[Math.floor(index / rotatePerSmtp) % senders.length]
+    }));
+}
+
+async function sendSequentially(items, options) {
     const results = [];
 
-    for (let index = 0; index < recipients.length; index += 1) {
+    for (let index = 0; index < items.length; index += 1) {
         if (options.shouldStop()) break;
 
-        const recipient = recipients[index];
+        const rawItem = items[index];
+        const recipient = rawItem?.recipient || rawItem;
+        const resolvedSender = options.resolveSender ? options.resolveSender(rawItem) : rawItem?.sender;
+        const item = rawItem?.recipient ? { recipient, sender: resolvedSender } : recipient;
+        const senderEmail = String(resolvedSender?.email || resolvedSender?.profile?.email || '').trim();
         let result;
         try {
-            await options.send(recipient);
-            result = { email: recipient.email, status: 'sent', error: '' };
+            await options.send(item);
+            result = {
+                email: recipient.email,
+                ...(senderEmail ? { from: senderEmail } : {}),
+                status: 'sent',
+                error: ''
+            };
         } catch (error) {
-            result = { email: recipient.email, status: 'failed', error: error.message || 'Delivery failed' };
+            result = {
+                email: recipient.email,
+                ...(senderEmail ? { from: senderEmail } : {}),
+                status: 'failed',
+                error: error.message || 'Delivery failed'
+            };
         }
         results.push(result);
-        await options.onResult(result, index + 1, recipients.length);
+        await options.onResult(result, index + 1, items.length);
 
-        if (index < recipients.length - 1 && !options.shouldStop() && options.delayMs > 0) {
+        if (index < items.length - 1 && !options.shouldStop() && options.delayMs > 0) {
             await new Promise((resolve) => setTimeout(resolve, options.delayMs));
         }
     }
@@ -377,6 +448,8 @@ async function sendSequentially(recipients, options) {
 }
 
 module.exports = {
+    buildDeliveryQueue,
+    buildSerialDeliveryQueue,
     consentFromValue,
     eligibleRecipients,
     filterRecipients,

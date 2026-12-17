@@ -849,6 +849,7 @@
                             <select id="setting-auto-config" class="um-input">
                                 <option value="free">Free SMTP (Gmail, Yahoo, Hotmail)</option>
                                 <option value="custom">Custom SMTP</option>
+                                <option value="all">All Enabled SMTPs (Free + Custom)</option>
                             </select>
                         </label>
                         <label class="settings-kv-row">
@@ -857,16 +858,23 @@
                                 value="3" readonly title="Total active SMTP accounts in use">
                         </label>
                         <label class="settings-kv-row">
+                            <span>Delivery Mode</span>
+                            <select id="setting-delivery-mode" class="um-input">
+                                <option value="serial-all">Serial (All senders per contact)</option>
+                                <option value="rotate">Rotate (Switch every N emails)</option>
+                            </select>
+                        </label>
+                        <label class="settings-kv-row">
+                            <span>Rotate per SMTP</span>
+                            <input id="setting-rotate-per-smtp" class="um-input" type="number" min="1" value="1">
+                        </label>
+                        <label class="settings-kv-row">
                             <span>Wait before sending (sec)</span>
                             <input id="setting-wait-seconds" class="um-input" type="number" min="0" value="0">
                         </label>
                         <label class="settings-kv-row">
                             <span>Retry if error (times)</span>
                             <input id="setting-retry-count" class="um-input" type="number" min="0" max="10" value="0">
-                        </label>
-                        <label class="settings-kv-row">
-                            <span>Rotate per SMTP</span>
-                            <input id="setting-rotate-per-smtp" class="um-input" type="number" min="1" value="1">
                         </label>
                         <label class="settings-kv-row">
                             <span>Sending Limit / min</span>
@@ -890,8 +898,15 @@
                                 <p class="panel-kicker">SMTP ACCOUNTS</p>
                                 <span id="smtp-mode-caption" class="smtp-mode-caption">Free SMTP presets: Gmail, Yahoo &amp; Hotmail</span>
                             </div>
-                            <button id="setting-add-custom-btn" class="compact-action" type="button">+ Add Custom
-                                SMTP</button>
+                            <div class="smtp-add-controls">
+                                <select id="setting-add-provider" class="compose-tb-select" aria-label="Choose SMTP provider to add">
+                                    <option value="gmail">Gmail</option>
+                                    <option value="yahoo">Yahoo</option>
+                                    <option value="hotmail">Hotmail</option>
+                                    <option value="custom">Custom SMTP</option>
+                                </select>
+                                <button id="setting-add-custom-btn" class="compact-action" type="button">+ Add Sender</button>
+                            </div>
                         </div>
 
                         <div id="setting-profile-list" class="smtp-profile-list" role="listbox"
@@ -1168,6 +1183,7 @@
                     <thead>
                         <tr>
                             <th class="number-col">#</th>
+                            <th>Sender</th>
                             <th>Recipient</th>
                             <th>Status</th>
                             <th>Details</th>

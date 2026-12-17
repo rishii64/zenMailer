@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { eligibleRecipients, filterRecipients, parseContactsCsv, sendSequentially } = require('../domain');
+const { buildDeliveryQueue, buildSerialDeliveryQueue, eligibleRecipients, filterRecipients, parseContactsCsv, sendSequentially } = require('../domain');
 
 test('CSV parsing handles quoted commas and only records explicit consent', () => {
     const result = parseContactsCsv([
@@ -93,4 +93,106 @@ test('filterRecipients applies category, company, city, and exclusion filters', 
     });
 
     assert.deepEqual(filtered.map((c) => c.email), ['a@acme.com']);
+});
+
+test('buildSerialDeliveryQueue sends from every active sender serially to each recipient', async () => {
+    const recipients = [{ email: 'r1@example.com' }, { email: 'r2@example.com' }];
+    const senders = [
+        { profile: { email: 's1@gmail.com' } },
+        { profile: { email: 's2@gmail.com' } },
+        { profile: { email: 's3@yahoo.com' } }
+    ];
+
+    const queue = buildSerialDeliveryQueue(recipients, senders);
+    assert.equal(queue.length, 6);
+
+    const log = [];
+    const results = await sendSequentially(queue, {
+        delayMs: 0,
+        shouldStop: () => false,
+        send: async ({ recipient, sender }) => {
+            log.push(`${sender.profile.email}->${recipient.email}`);
+        },
+        onResult: () => {}
+    });
+
+    assert.deepEqual(log, [
+        's1@gmail.com->r1@example.com',
+        's2@gmail.com->r1@example.com',
+        's3@yahoo.com->r1@example.com',
+        's1@gmail.com->r2@example.com',
+        's2@gmail.com->r2@example.com',
+        's3@yahoo.com->r2@example.com'
+    ]);
+    assert.deepEqual(results.map((r) => r.from), [
+        's1@gmail.com',
+        's2@gmail.com',
+        's3@yahoo.com',
+        's1@gmail.com',
+        's2@gmail.com',
+        's3@yahoo.com'
+    ]);
+});
+
+test('buildSerialDeliveryQueue skips already-sent sender/recipient pairs when resuming', () => {
+    const queue = buildSerialDeliveryQueue(
+        [{ email: 'r1@example.com' }],
+        [{ profile: { email: 's1@gmail.com' } }, { profile: { email: 's2@gmail.com' } }],
+        {
+            skipPreviouslySent: true,
+            previousResults: [
+                { email: 'r1@example.com', from: 's1@gmail.com', status: 'sent' },
+                { email: 'r1@example.com', from: 's2@gmail.com', status: 'failed' }
+            ]
+        }
+    );
+
+    assert.equal(queue.length, 1);
+    assert.equal(queue[0].sender.profile.email, 's2@gmail.com');
+});
+
+test('buildDeliveryQueue rotates senders every rotatePerSmtp emails in rotate mode', () => {
+    const recipients = [
+        { email: 'r1@example.com' },
+        { email: 'r2@example.com' },
+        { email: 'r3@example.com' },
+        { email: 'r4@example.com' },
+        { email: 'r5@example.com' }
+    ];
+    const senders = [
+        { profile: { email: 's1@gmail.com' } },
+        { profile: { email: 's2@yahoo.com' } }
+    ];
+
+    const queue = buildDeliveryQueue(recipients, senders, {
+        mode: 'rotate',
+        rotatePerSmtp: 2
+    });
+
+    assert.deepEqual(
+        queue.map((item) => `${item.sender.profile.email}->${item.recipient.email}`),
+        [
+            's1@gmail.com->r1@example.com',
+            's1@gmail.com->r2@example.com',
+            's2@yahoo.com->r3@example.com',
+            's2@yahoo.com->r4@example.com',
+            's1@gmail.com->r5@example.com'
+        ]
+    );
+});
+
+test('buildDeliveryQueue in rotate mode skips already-sent recipients when resuming', () => {
+    const queue = buildDeliveryQueue(
+        [{ email: 'r1@example.com' }, { email: 'r2@example.com' }],
+        [{ profile: { email: 's1@gmail.com' } }, { profile: { email: 's2@yahoo.com' } }],
+        {
+            mode: 'rotate',
+            rotatePerSmtp: 1,
+            skipPreviouslySent: true,
+            previousResults: [{ email: 'r1@example.com', from: 's1@gmail.com', status: 'sent' }]
+        }
+    );
+
+    assert.equal(queue.length, 1);
+    assert.equal(queue[0].recipient.email, 'r2@example.com');
 });

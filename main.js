@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {
+    buildDeliveryQueue,
     eligibleRecipients,
     filterRecipients,
     mapRowsToContacts,
@@ -25,6 +26,7 @@ async function persistStore() {
 const FREE_SMTP_PRESETS = [
     {
         id: 'free-google',
+        provider: 'gmail',
         kind: 'free',
         label: 'Gmail',
         host: 'smtp.gmail.com',
@@ -33,6 +35,7 @@ const FREE_SMTP_PRESETS = [
     },
     {
         id: 'free-yahoo',
+        provider: 'yahoo',
         kind: 'free',
         label: 'Yahoo',
         host: 'smtp.mail.yahoo.com',
@@ -41,6 +44,7 @@ const FREE_SMTP_PRESETS = [
     },
     {
         id: 'free-hotmail',
+        provider: 'hotmail',
         kind: 'free',
         label: 'Hotmail',
         host: 'smtp-mail.outlook.com',
@@ -48,6 +52,20 @@ const FREE_SMTP_PRESETS = [
         secure: false
     }
 ];
+
+function findFreePreset(rawProfile = {}) {
+    const byId = FREE_SMTP_PRESETS.find((p) => p.id === rawProfile.id);
+    if (byId) return byId;
+    const provider = String(rawProfile.provider || '').trim().toLowerCase();
+    const byProvider = FREE_SMTP_PRESETS.find((p) => p.provider === provider);
+    if (byProvider) return byProvider;
+    const hostLower = String(rawProfile.host || '').toLowerCase();
+    if (hostLower.includes('yahoo')) return FREE_SMTP_PRESETS[1];
+    if (hostLower.includes('outlook') || hostLower.includes('hotmail') || hostLower.includes('office365')) {
+        return FREE_SMTP_PRESETS[2];
+    }
+    return FREE_SMTP_PRESETS[0];
+}
 
 function defaultAutoSettings(raw = {}) {
     return {
@@ -77,6 +95,7 @@ function ensureNormalizedSettings(raw = {}) {
         const email = String(saved.email || '').trim();
         return {
             id: preset.id,
+            provider: preset.provider,
             kind: 'free',
             label: preset.label,
             senderName: String(saved.senderName || '').trim(),
@@ -91,10 +110,34 @@ function ensureNormalizedSettings(raw = {}) {
         };
     });
 
+    const builtInIds = new Set(FREE_SMTP_PRESETS.map((p) => p.id));
+    const extraFreeProfiles = existingProfiles
+        .filter((p) => p && p.kind === 'free' && !builtInIds.has(p.id))
+        .map((p) => {
+            const preset = findFreePreset(p);
+            const email = String(p.email || '').trim();
+            return {
+                id: String(p.id || `free-${crypto.randomUUID()}`),
+                provider: preset.provider,
+                kind: 'free',
+                label: String(p.label || preset.label).trim(),
+                senderName: String(p.senderName || '').trim(),
+                email,
+                host: preset.host,
+                port: preset.port,
+                secure: preset.secure,
+                username: String(p.username || email).trim(),
+                passwordEncrypted: String(p.passwordEncrypted || ''),
+                enabled: p.enabled !== false,
+                disabled: p.disabled === true
+            };
+        });
+
     const customProfiles = existingProfiles
         .filter((p) => p && p.kind === 'custom')
         .map((p) => ({
             id: String(p.id || `custom-${crypto.randomUUID()}`),
+            provider: 'custom',
             kind: 'custom',
             label: String(p.label || p.host || 'Custom SMTP').trim(),
             senderName: String(p.senderName || '').trim(),
@@ -104,12 +147,11 @@ function ensureNormalizedSettings(raw = {}) {
             secure: p.secure === true,
             username: String(p.username || '').trim(),
             passwordEncrypted: String(p.passwordEncrypted || ''),
-            connections: Math.max(1, Math.min(20, Number(p.connections) || defaultConn)),
             enabled: p.enabled !== false,
             disabled: p.disabled === true
         }));
 
-    let autoConfig = raw.autoConfig === 'custom' ? 'custom' : 'free';
+    let autoConfig = ['free', 'custom', 'all'].includes(raw.autoConfig) ? raw.autoConfig : 'free';
     let activeProfileId = String(raw.activeProfileId || '');
 
     // Migrate legacy single-SMTP settings if no profile has credentials yet
@@ -152,22 +194,23 @@ function ensureNormalizedSettings(raw = {}) {
         }
     }
 
-    const allProfiles = [...freeProfiles, ...customProfiles];
+    const allProfiles = [...freeProfiles, ...extraFreeProfiles, ...customProfiles];
     if (!allProfiles.some((p) => p.id === activeProfileId)) {
-        activeProfileId = allProfiles.find((p) => p.kind === autoConfig && p.email)?.id
-            || allProfiles.find((p) => p.kind === autoConfig)?.id
+        activeProfileId = allProfiles.find((p) => (autoConfig === 'all' || p.kind === autoConfig) && p.email)?.id
+            || allProfiles.find((p) => (autoConfig === 'all' || p.kind === autoConfig))?.id
             || freeProfiles[0].id;
     }
 
     const activeProfile = allProfiles.find((p) => p.id === activeProfileId) || freeProfiles[0];
     const activeCount = allProfiles.filter((p) =>
-        p.kind === autoConfig
+        (autoConfig === 'all' || p.kind === autoConfig)
         && p.enabled !== false
         && p.disabled !== true
     ).length;
 
     return {
         autoConfig,
+        deliveryMode: raw.deliveryMode === 'rotate' ? 'rotate' : 'serial-all',
         activeProfileId,
         connections: activeCount,
         waitBeforeSending: Math.max(0, Math.floor(Number(raw.waitBeforeSending) || 0)),
@@ -303,7 +346,7 @@ function smtpOptions(settings, password) {
 async function resolveSendingTransporters(settings) {
     const normalized = ensureNormalizedSettings(settings);
     const matching = normalized.smtpProfiles.filter((profile) =>
-        profile.kind === normalized.autoConfig
+        (normalized.autoConfig === 'all' || profile.kind === normalized.autoConfig)
         && profile.enabled !== false
         && profile.disabled !== true
         && profile.host
@@ -312,9 +355,8 @@ async function resolveSendingTransporters(settings) {
         && profile.passwordEncrypted
     );
 
-    const ordered = matching.sort((a, b) => (a.id === normalized.activeProfileId ? -1 : (b.id === normalized.activeProfileId ? 1 : 0)));
     const resolved = [];
-    for (const profile of ordered) {
+    for (const profile of matching) {
         const password = await decryptPassword(profile.passwordEncrypted);
         if (!password) continue;
         resolved.push({
@@ -340,7 +382,9 @@ async function resolveSendingTransporters(settings) {
     }
 
     if (resolved.length === 0) {
-        const modeLabel = normalized.autoConfig === 'custom' ? 'Custom SMTP' : 'Free SMTP (Gmail, Yahoo, or Hotmail)';
+        const modeLabel = normalized.autoConfig === 'custom'
+            ? 'Custom SMTP'
+            : (normalized.autoConfig === 'all' ? 'SMTP' : 'Free SMTP (Gmail, Yahoo, or Hotmail)');
         throw new Error(`Configure and enable at least one ${modeLabel} account with email, username, and password in App Settings.`);
     }
     return resolved;
@@ -409,14 +453,6 @@ function effectiveCampaignRecipients(campaign) {
     const settingsAuto = ensureNormalizedSettings(store.settings).defaultAutoSettings;
     const auto = { ...settingsAuto, ...(campaign.autoSettings || {}) };
     let recipients = filterRecipients(store.contacts, mergeGlobalAndCampaignFilter(campaign));
-    if (auto.skipPreviouslySent) {
-        const alreadySent = new Set(
-            (campaign.results || [])
-                .filter((entry) => entry && entry.status === 'sent')
-                .map((entry) => String(entry.email || '').trim().toLowerCase())
-        );
-        recipients = recipients.filter((contact) => !alreadySent.has(String(contact.email || '').trim().toLowerCase()));
-    }
     const maxRecipients = Math.max(0, Number(auto.maxRecipients) || 0);
     if (maxRecipients > 0) {
         recipients = recipients.slice(0, maxRecipients);
@@ -447,22 +483,26 @@ async function runCampaign(campaign) {
     const delayMs = Math.max(baseDelayMs, perMinDelay, perHourDelay);
     const maxFailures = Math.max(0, Number(auto.stopAfterConsecutiveFailures) || 0);
     const retryLimit = Math.max(0, Number(settings.retryOnError) || 0);
-    const rotateEvery = Math.max(1, Number(settings.rotatePerSmtp) || 1);
     const autoDisableThreshold = Math.max(0, Number(settings.autoDisableSmtp) || 0);
     let consecutiveCampaignFailures = 0;
-    let activeIndex = 0;
-    let sentOnCurrentSmtp = 0;
 
     try {
         transporterEntries = await resolveSendingTransporters(settings);
         const recipients = effectiveCampaignRecipients(campaign);
+        const previousResults = Array.isArray(campaign.results) ? [...campaign.results] : [];
+        const deliveryQueue = buildDeliveryQueue(recipients, transporterEntries, {
+            mode: settings.deliveryMode,
+            rotatePerSmtp: settings.rotatePerSmtp,
+            skipPreviouslySent: auto.skipPreviouslySent === true,
+            previousResults
+        });
         const attachments = Array.isArray(campaign.attachments)
             ? campaign.attachments
                 .filter((item) => item && item.path)
                 .map((item) => ({ filename: item.filename || path.basename(item.path), path: item.path }))
             : [];
         campaign.status = 'sending';
-        campaign.total = recipients.length;
+        campaign.total = deliveryQueue.length;
         campaign.sent = 0;
         campaign.failed = 0;
         campaign.opened = null;
@@ -478,20 +518,21 @@ async function runCampaign(campaign) {
             await sleepCancellable(settings.waitBeforeSending * 1000);
         }
 
-        await sendSequentially(recipients, {
+        await sendSequentially(deliveryQueue, {
             delayMs,
             shouldStop: () => activeCampaign?.stopRequested === true,
-            send: async (recipient) => {
-                const available = transporterEntries.filter((entry) => !entry.autoDisabled);
-                if (available.length === 0) {
+            resolveSender: (item) => {
+                if (settings.deliveryMode !== 'rotate' || !item.sender?.autoDisabled) return item.sender;
+                const fallback = transporterEntries.find((entry) => !entry.autoDisabled);
+                return fallback || item.sender;
+            },
+            send: async ({ recipient, sender: current }) => {
+                if (!transporterEntries.some((entry) => !entry.autoDisabled)) {
                     throw new Error('All configured SMTP accounts were auto-disabled after repeated errors.');
                 }
-                if (sentOnCurrentSmtp >= rotateEvery) {
-                    activeIndex = (activeIndex + 1) % available.length;
-                    sentOnCurrentSmtp = 0;
+                if (current.autoDisabled) {
+                    throw new Error(`SMTP account ${current.profile.email} was auto-disabled after repeated errors.`);
                 }
-                const current = available[activeIndex % available.length];
-                sentOnCurrentSmtp += 1;
 
                 const subject = applyPersonalizationTags(campaign.subject, recipient);
                 const textSource = campaign.body || htmlToPlainText(campaign.html);
@@ -827,11 +868,22 @@ function registerIpcHandlers() {
         if (!campaign.subject || (!campaign.body && !campaign.html)) {
             throw new Error('The campaign needs a subject and message.');
         }
-        if (effectiveCampaignRecipients(campaign).length === 0) {
+        const recipients = effectiveCampaignRecipients(campaign);
+        if (recipients.length === 0) {
             throw new Error('No eligible contacts match this campaign and its filter settings.');
         }
         const previewTransporters = await resolveSendingTransporters(store.settings);
         for (const entry of previewTransporters) entry.transporter.close();
+        const normalizedSettings = ensureNormalizedSettings(store.settings);
+        const auto = { ...normalizedSettings.defaultAutoSettings, ...(campaign.autoSettings || {}) };
+        if (buildDeliveryQueue(recipients, previewTransporters, {
+            mode: normalizedSettings.deliveryMode,
+            rotatePerSmtp: normalizedSettings.rotatePerSmtp,
+            skipPreviouslySent: auto.skipPreviouslySent === true,
+            previousResults: campaign.results
+        }).length === 0) {
+            throw new Error('All matching recipients have already received this campaign.');
+        }
         activeCampaign = { id, stopRequested: false };
         void runCampaign(campaign);
         return { started: true };
@@ -937,6 +989,7 @@ function registerIpcHandlers() {
             }
             nextProfiles.push({
                 id: String(rawProfile.id),
+                provider: String(rawProfile.provider || (rawProfile.kind === 'custom' ? 'custom' : findFreePreset(rawProfile).provider)),
                 kind: rawProfile.kind === 'custom' ? 'custom' : 'free',
                 label: String(rawProfile.label || rawProfile.host || 'SMTP').trim(),
                 senderName: String(rawProfile.senderName || '').trim(),
@@ -946,7 +999,6 @@ function registerIpcHandlers() {
                 secure: rawProfile.secure === true,
                 username: String(rawProfile.username || '').trim(),
                 passwordEncrypted,
-                connections: Math.max(1, Math.min(20, Number(rawProfile.connections) || Number(input.connections) || 3)),
                 enabled: rawProfile.enabled !== false,
                 disabled: rawProfile.disabled === true
             });
@@ -954,7 +1006,8 @@ function registerIpcHandlers() {
 
         store.settings = ensureNormalizedSettings({
             ...current,
-            autoConfig: input.autoConfig === 'custom' ? 'custom' : 'free',
+            autoConfig: ['free', 'custom', 'all'].includes(input.autoConfig) ? input.autoConfig : 'free',
+            deliveryMode: input.deliveryMode === 'rotate' ? 'rotate' : 'serial-all',
             activeProfileId: String(input.activeProfileId || current.activeProfileId),
             connections: Math.max(1, Math.min(20, Number(input.connections) || current.connections || 3)),
             waitBeforeSending: Math.max(0, Math.floor(Number(input.waitBeforeSending) || 0)),
@@ -976,7 +1029,7 @@ function registerIpcHandlers() {
         const profile = input.profileId
             ? current.smtpProfiles.find((p) => p.id === input.profileId)
             : null;
-        const encryptedFallback = profile?.passwordEncrypted || current.passwordEncrypted;
+        const encryptedFallback = input.profileId ? (profile?.passwordEncrypted || '') : current.passwordEncrypted;
         const password = String(input.password || '') || await decryptPassword(encryptedFallback);
         const transporter = nodemailer.createTransport(smtpOptions(input, password));
         try {
