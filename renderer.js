@@ -218,6 +218,16 @@ function renderContacts() {
     const contacts = visibleContacts();
     document.querySelector('#contact-count').textContent = String(state.contacts.length);
     document.querySelector('#visible-contact-count').textContent = `${contacts.length} contact${contacts.length === 1 ? '' : 's'}`;
+    const allOptedIn = state.contacts.length > 0 && state.contacts.every((c) => c.consent === true);
+    const toggleConsentBtn = document.querySelector('#toggle-consent-all-btn');
+    if (toggleConsentBtn) {
+        toggleConsentBtn.disabled = state.contacts.length === 0;
+        toggleConsentBtn.textContent = allOptedIn ? 'Opt-Out All' : 'Opt-In All';
+        toggleConsentBtn.classList.toggle('compact-action-emerald', !allOptedIn);
+        toggleConsentBtn.classList.toggle('compact-action-amber', allOptedIn);
+    }
+    const removeAllContactsBtn = document.querySelector('#remove-all-contacts-btn');
+    if (removeAllContactsBtn) removeAllContactsBtn.disabled = state.contacts.length === 0;
     elements.contactsEmpty.classList.toggle('visible', contacts.length === 0);
     elements.contactsEmpty.querySelector('strong').textContent = state.contacts.length ? 'No matching contacts' : 'Your address book is ready';
     elements.contactsEmpty.querySelector('span:last-child').textContent = state.contacts.length ? 'Try another search or category.' : 'Add a contact or import a CSV to get started.';
@@ -1284,6 +1294,27 @@ document.addEventListener('click', async (event) => {
         try {
             if (action === 'new-contact') openContact();
             if (action === 'import') openImportModal();
+            if (action === 'toggle-consent-all') {
+                if (state.contacts.length === 0) return;
+                const allOptedIn = state.contacts.every((c) => c.consent === true);
+                const nextConsent = !allOptedIn;
+                const prompt = nextConsent
+                    ? `Grant opt-in permission to all ${state.contacts.length} contacts in the address book?`
+                    : `Opt out all ${state.contacts.length} contacts in the address book?`;
+                if (!window.confirm(prompt)) return;
+                state.contacts = await api.setAllContactsConsent(nextConsent);
+                renderAll();
+                showMessage(nextConsent
+                    ? `All ${state.contacts.length} contacts marked as opted in.`
+                    : `All ${state.contacts.length} contacts opted out.`);
+            }
+            if (action === 'remove-all-contacts') {
+                if (state.contacts.length === 0) return;
+                if (!window.confirm(`Remove all ${state.contacts.length} contacts from the address book? This cannot be undone.`)) return;
+                state.contacts = await api.deleteAllContacts();
+                renderAll();
+                showMessage('All contacts removed from the address book.');
+            }
             if (action === 'compose') openCampaign();
             if (action === 'start') await startSelectedCampaign();
             if (action === 'stop') {

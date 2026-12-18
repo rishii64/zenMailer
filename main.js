@@ -627,6 +627,26 @@ function registerIpcHandlers() {
         return store.contacts;
     });
 
+    ipcMain.handle('contacts:set-all-consent', async (_event, consent) => {
+        const optedIn = Boolean(consent);
+        const now = new Date().toISOString();
+        store.contacts = store.contacts.map((contact) => ({
+            ...contact,
+            consent: optedIn,
+            subscribedEnabled: optedIn,
+            subscribedOn: optedIn ? (contact.subscribedOn || now) : '',
+            updatedAt: now
+        }));
+        await persistStore();
+        return store.contacts;
+    });
+
+    ipcMain.handle('contacts:delete-all', async () => {
+        store.contacts = [];
+        await persistStore();
+        return store.contacts;
+    });
+
     ipcMain.handle('contacts:import', async () => {
         const selection = await dialog.showOpenDialog(mainWindow, {
             title: 'Import contacts',

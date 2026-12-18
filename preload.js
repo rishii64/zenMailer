@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld('zenMailer', {
     loadData: () => ipcRenderer.invoke('app:load-data'),
     saveContact: (contact) => ipcRenderer.invoke('contacts:save', contact),
     deleteContact: (id) => ipcRenderer.invoke('contacts:delete', id),
+    setAllContactsConsent: (consent) => ipcRenderer.invoke('contacts:set-all-consent', consent),
+    deleteAllContacts: () => ipcRenderer.invoke('contacts:delete-all'),
     importContacts: () => ipcRenderer.invoke('contacts:import'),
     pickExcelImport: () => ipcRenderer.invoke('contacts:pick-excel'),
     pickTextImport: () => ipcRenderer.invoke('contacts:pick-text'),
