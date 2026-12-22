@@ -1,6 +1,24 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildDeliveryQueue, buildSerialDeliveryQueue, eligibleRecipients, filterRecipients, parseContactsCsv, sendSequentially } = require('../domain');
+const {
+    applyPersonalizationTags,
+    buildCsvReport,
+    buildDeliveryQueue,
+    buildSerialDeliveryQueue,
+    classifyDeliveryFailure,
+    computeAnalyticsSummary,
+    computeSmtpUsage,
+    eligibleRecipients,
+    filterRecipients,
+    mapDynamicCampaignData,
+    nextSenderName,
+    parseContactsCsv,
+    parseSenderNamesText,
+    resolveSenderNameForSend,
+    sendSequentially,
+    validateAttachments
+} = require('../domain');
+const { buildXlsxBuffer, parseExcelBuffer } = require('../importers');
 
 test('CSV parsing handles quoted commas and only records explicit consent', () => {
     const result = parseContactsCsv([
@@ -195,4 +213,229 @@ test('buildDeliveryQueue in rotate mode skips already-sent recipients when resum
 
     assert.equal(queue.length, 1);
     assert.equal(queue[0].recipient.email, 'r2@example.com');
+});
+
+test('sender-name rotation cycles through parsed sender names per SMTP profile', () => {
+    const names = parseSenderNamesText('Alice Team, Bob Desk\nAlice Team\nCharlie Support');
+    assert.deepEqual(names, ['Alice Team', 'Bob Desk', 'Charlie Support']);
+
+    const profile = { senderName: 'Primary Sender', senderNames: names, rotateSenderNames: true };
+    const seq = [];
+    let cursor = 0;
+    for (let i = 0; i < 5; i += 1) {
+        const res = nextSenderName(profile, cursor);
+        seq.push(res.name);
+        cursor = res.nextCursor;
+    }
+    assert.deepEqual(seq, ['Primary Sender', 'Alice Team', 'Bob Desk', 'Charlie Support', 'Primary Sender']);
+
+    const globalSeq = [];
+    let gCursor = 0;
+    const globalSettings = { senderNames: names, rotateSenderNames: true };
+    for (let i = 0; i < 4; i += 1) {
+        const res = resolveSenderNameForSend({ senderName: 'Static SMTP', email: 'a@b.com' }, globalSettings, gCursor);
+        globalSeq.push(res.name);
+        gCursor = res.nextCursor;
+    }
+    assert.deepEqual(globalSeq, ['Alice Team', 'Bob Desk', 'Charlie Support', 'Alice Team']);
+
+    const offRes = resolveSenderNameForSend({ senderName: 'Static SMTP', email: 'a@b.com' }, { senderNames: names, rotateSenderNames: false }, 1);
+    assert.equal(offRes.name, 'Static SMTP');
+});
+
+test('buildDeliveryQueue supports sender-names-rotate and sender-names-serial across all 1/N combinations', () => {
+    const oneContact = [{ email: 'c1@example.com' }];
+    const twoContacts = [{ email: 'c1@example.com' }, { email: 'c2@example.com' }];
+    const oneSmtp = [{ profile: { id: 'p1', email: 's1@gmail.com' } }];
+    const twoSmtps = [{ profile: { id: 'p1', email: 's1@gmail.com' } }, { profile: { id: 'p2', email: 's2@yahoo.com' } }];
+    const senderNames = ['Alice', 'Bob', 'Charlie'];
+
+    // 1. 1 contact + 1 SMTP -> 3 emails (one per sender name)
+    const q1 = buildDeliveryQueue(oneContact, oneSmtp, {
+        mode: 'sender-names-rotate',
+        senderNames,
+        rotateSenderNames: true
+    });
+    assert.deepEqual(q1.map((x) => `${x.sender.profile.email}:${x.fromName}->${x.recipient.email}`), [
+        's1@gmail.com:Alice->c1@example.com',
+        's1@gmail.com:Bob->c1@example.com',
+        's1@gmail.com:Charlie->c1@example.com'
+    ]);
+
+    // 2. 1 contact + N SMTPs -> 3 emails (one per sender name rotating across SMTPs)
+    const q2 = buildDeliveryQueue(oneContact, twoSmtps, {
+        mode: 'sender-names-rotate',
+        rotatePerSmtp: 1,
+        senderNames,
+        rotateSenderNames: true
+    });
+    assert.deepEqual(q2.map((x) => `${x.sender.profile.email}:${x.fromName}->${x.recipient.email}`), [
+        's1@gmail.com:Alice->c1@example.com',
+        's2@yahoo.com:Bob->c1@example.com',
+        's1@gmail.com:Charlie->c1@example.com'
+    ]);
+
+    // 3. N contacts + 1 SMTP -> 2*3 = 6 emails (every sender name per contact)
+    const q3 = buildDeliveryQueue(twoContacts, oneSmtp, {
+        mode: 'sender-names-rotate',
+        senderNames,
+        rotateSenderNames: true
+    });
+    assert.equal(q3.length, 6);
+
+    // 4. N contacts + N SMTPs -> 2*3 = 6 emails (rotate) vs 2*2*3 = 12 emails (serial)
+    const q4Rotate = buildDeliveryQueue(twoContacts, twoSmtps, {
+        mode: 'sender-names-rotate',
+        senderNames,
+        rotateSenderNames: true
+    });
+    assert.equal(q4Rotate.length, 6);
+
+    const q4Serial = buildDeliveryQueue(twoContacts, twoSmtps, {
+        mode: 'sender-names-serial',
+        senderNames,
+        rotateSenderNames: true
+    });
+    assert.equal(q4Serial.length, 12);
+
+    // Unchecked rotateSenderNames falls back to 1 static email per contact/SMTP
+    const qUnchecked = buildDeliveryQueue(oneContact, oneSmtp, {
+        mode: 'sender-names-rotate',
+        senderNames,
+        rotateSenderNames: false
+    });
+    assert.equal(qUnchecked.length, 1);
+    assert.equal(qUnchecked[0].fromName, undefined);
+
+    // Resuming skips only (recipient, fromName) already sent
+    const qResume = buildDeliveryQueue(oneContact, twoSmtps, {
+        mode: 'sender-names-rotate',
+        senderNames,
+        rotateSenderNames: true,
+        skipPreviouslySent: true,
+        previousResults: [{ email: 'c1@example.com', from: 's1@gmail.com', fromName: 'Alice', status: 'sent' }]
+    });
+    assert.deepEqual(qResume.map((x) => x.fromName), ['Bob', 'Charlie']);
+});
+
+test('computeSmtpUsage tracks hourly and daily caps accurately', () => {
+    const now = Date.parse('2026-12-21T12:00:00.000Z');
+    const profile = { id: 'p1', email: 's@example.com', host: 'smtp.example.com', hasPassword: true, hourlyLimit: 2, dailyLimit: 3 };
+    const logs = [
+        { profileId: 'p1', status: 'sent', timestamp: '2026-12-21T11:45:00.000Z' },
+        { profileId: 'p1', status: 'sent', timestamp: '2026-12-21T11:15:00.000Z' },
+        { profileId: 'p1', status: 'sent', timestamp: '2026-12-21T08:00:00.000Z' },
+        { profileId: 'p1', status: 'failed', timestamp: '2026-12-21T11:50:00.000Z' }
+    ];
+    const usage = computeSmtpUsage(profile, logs, now);
+    assert.equal(usage.hourlySent, 2);
+    assert.equal(usage.dailySent, 3);
+    assert.equal(usage.totalFailed, 1);
+    assert.equal(usage.limitReached, true);
+    assert.equal(usage.statusText, 'Daily limit reached');
+});
+
+test('applyPersonalizationTags supports {{name}}, {Tag}, and custom CSV columns', () => {
+    const recipient = {
+        email: 'riley@acme.com',
+        firstName: 'Riley',
+        lastName: 'Stone',
+        company: 'Acme'
+    };
+    const dynRow = { vars: { plan_tier: 'Pro Plus', RenewalDate: 'Jan 15' } };
+    const out = applyPersonalizationTags(
+        'Hi {{name}} ({{email}}) at {Company} — {{plan_tier}} renews {{RenewalDate}}',
+        recipient,
+        dynRow
+    );
+    assert.equal(out, 'Hi Riley Stone (riley@acme.com) at Acme — Pro Plus renews Jan 15');
+});
+
+test('mapDynamicCampaignData maps dynamic subjects, bodies, custom vars, and comma-separated names', () => {
+    const rows = [
+        ['Email', 'Name', 'Subject', 'Body', 'Coupon'],
+        ['alice@example.com, bob@example.com', 'Alice Lee, Bob Ray', 'Offer for {{name}}', 'Code {{Coupon}}', 'SAVE20'],
+        ['', 'Cara Diaz, Dan Fox', 'Hello {{name}}', 'Body text', 'VIP10']
+    ];
+    const mapped = mapDynamicCampaignData(rows, {
+        hasHeader: true,
+        mapping: ['email', 'name', 'subject', 'body', 'custom'],
+        splitCommaNames: true
+    });
+
+    assert.equal(mapped.length, 4);
+    assert.equal(mapped[0].email, 'alice@example.com');
+    assert.equal(mapped[0].name, 'Alice Lee');
+    assert.equal(mapped[1].email, 'bob@example.com');
+    assert.equal(mapped[1].name, 'Bob Ray');
+    assert.equal(mapped[2].name, 'Cara Diaz');
+    assert.equal(mapped[3].name, 'Dan Fox');
+});
+
+test('validateAttachments rejects unsupported formats and oversized files', () => {
+    const ok = validateAttachments([
+        { filename: 'brochure.pdf', size: 1024 * 500 },
+        { filename: 'photo.PNG', size: 2048 },
+        { filename: 'sheet.xlsx', size: 4096 }
+    ]);
+    assert.equal(ok.valid, true);
+
+    const badExt = validateAttachments([{ filename: 'script.exe', size: 100 }]);
+    assert.equal(badExt.valid, false);
+    assert.match(badExt.errors[0], /Unsupported format/);
+
+    const badSize = validateAttachments([{ filename: 'big.pdf', size: 20 * 1024 * 1024 }]);
+    assert.equal(badSize.valid, false);
+    assert.match(badSize.errors[0], /15 MB/);
+});
+
+test('computeAnalyticsSummary separates delivered, opened, unopened, bounced, and rejected metrics', () => {
+    assert.equal(classifyDeliveryFailure({ responseCode: 550, message: 'User unknown' }), 'bounced');
+    assert.equal(classifyDeliveryFailure({ responseCode: 554, message: 'Message rejected as spam' }), 'rejected');
+
+    const campaigns = [
+        { id: 'c1', subject: 'Launch', status: 'sending', total: 5, sent: 2, failed: 1 }
+    ];
+    const smtpProfiles = [{ id: 'p1', label: 'Gmail', email: 's@gmail.com', hourlyLimit: 10, dailyLimit: 50, enabled: true, hasPassword: true }];
+    const logs = [
+        { trackingId: 't1', timestamp: '2026-12-21T10:00:00.000Z', campaignId: 'c1', campaignSubject: 'Launch', profileId: 'p1', fromEmail: 's@gmail.com', toEmail: 'a@x.com', status: 'sent', opened: true, openedCount: 2 },
+        { trackingId: 't2', timestamp: '2026-12-21T10:05:00.000Z', campaignId: 'c1', campaignSubject: 'Launch', profileId: 'p1', fromEmail: 's@gmail.com', toEmail: 'b@x.com', status: 'sent', opened: false },
+        { trackingId: 't3', timestamp: '2026-12-21T10:10:00.000Z', campaignId: 'c1', campaignSubject: 'Launch', profileId: 'p1', fromEmail: 's@gmail.com', toEmail: 'c@x.com', status: 'failed', failureKind: 'bounced', error: '550 User unknown' },
+        { trackingId: 't4', timestamp: '2026-12-19T10:10:00.000Z', campaignId: 'c1', campaignSubject: 'Launch', profileId: 'p1', fromEmail: 's@gmail.com', toEmail: 'd@x.com', status: 'failed', failureKind: 'rejected', error: '554 Rejected' }
+    ];
+
+    const all = computeAnalyticsSummary({ campaigns, smtpProfiles, deliveryLogs: logs });
+    assert.equal(all.metrics.totalSent, 4);
+    assert.equal(all.metrics.delivered, 2);
+    assert.equal(all.metrics.opened, 1);
+    assert.equal(all.metrics.unopened, 1);
+    assert.equal(all.metrics.openRate, 50);
+    assert.equal(all.metrics.inProgress, 2);
+    assert.equal(all.metrics.failed, 2);
+    assert.equal(all.metrics.bounced, 1);
+    assert.equal(all.metrics.rejected, 1);
+
+    const dateFiltered = computeAnalyticsSummary({
+        campaigns,
+        smtpProfiles,
+        deliveryLogs: logs,
+        filters: { dateFrom: '2026-12-21', dateTo: '2026-12-21' }
+    });
+    assert.equal(dateFiltered.logs.length, 3);
+    assert.equal(dateFiltered.metrics.rejected, 0);
+
+    const csv = buildCsvReport(all.logs, [{ label: 'Recipient', key: 'toEmail' }]);
+    assert.match(csv, /a@x\.com/);
+});
+
+test('buildXlsxBuffer produces a valid multi-sheet Excel workbook readable by parseExcelBuffer', () => {
+    const xlsx = buildXlsxBuffer([
+        { name: 'Summary', rows: [['Metric', 'Count'], ['Delivered', 42]] },
+        { name: 'Logs', rows: [['Email', 'Opened'], ['user@example.com', 'Yes']] }
+    ]);
+    const parsed = parseExcelBuffer(xlsx);
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].name, 'Summary');
+    assert.deepEqual(parsed[0].rows[1], ['Delivered', '42']);
+    assert.deepEqual(parsed[1].rows[1], ['user@example.com', 'Yes']);
 });

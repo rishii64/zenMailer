@@ -32,8 +32,24 @@ const state = {
         savedRange: null,
         spellcheck: true,
         designDirty: false,
-        designBaselineHtml: ''
-    }
+        designBaselineHtml: '',
+        senderConfig: { profileId: 'auto', fromName: '', fromEmail: '', replyTo: '' },
+        dynamicConfig: { subjectMode: 'static', bodyMode: 'static', sourceFileName: '', hasHeader: true, headers: [], mapping: [], splitCommaNames: true, useImportedRecipients: true, rows: [] }
+    },
+    dynamicDraft: {
+        sourceFileName: '',
+        sheets: [],
+        activeSheetIndex: 0,
+        rows: [],
+        headers: [],
+        mapping: [],
+        hasHeader: true
+    },
+    previewState: {
+        items: [],
+        index: 0
+    },
+    dashboardTab: 'overview'
 };
 
 const elements = {
@@ -672,10 +688,18 @@ function formatFileSize(bytes) {
 function renderComposeAttachments() {
     const box = document.querySelector('#campaign-attachments-box');
     const items = state.composeDraft.attachments || [];
-    box.innerHTML = items.map((file, idx) => `<span class="compose-attach-pill" title="${escapeHtml(file.path)}">
-        <span>${escapeHtml(file.filename)} (${formatFileSize(file.size)})</span>
-        <button type="button" data-remove-attachment="${idx}" aria-label="Remove ${escapeHtml(file.filename)}">×</button>
-    </span>`).join('');
+    box.innerHTML = items.map((file, idx) => {
+        const ext = String(file.ext || (file.filename || '').split('.').pop() || '').toUpperCase() || 'FILE';
+        const invalid = file.valid === false;
+        const tip = invalid ? `${file.path} — ${file.error}` : file.path;
+        return `<span class="compose-attach-chip ${invalid ? 'is-invalid' : ''}" title="${escapeHtml(tip)}">
+            <span class="attach-type-badge">${escapeHtml(ext)}</span>
+            <span>${escapeHtml(file.filename)} (${formatFileSize(file.size)})</span>
+            ${invalid ? `<small>${escapeHtml(file.error || 'Invalid')}</small>` : ''}
+            <button class="attach-chip-btn" type="button" data-preview-attachment="${idx}" title="Preview ${escapeHtml(file.filename)}" aria-label="Preview ${escapeHtml(file.filename)}">👁</button>
+            <button class="attach-chip-btn" type="button" data-remove-attachment="${idx}" title="Remove ${escapeHtml(file.filename)}" aria-label="Remove ${escapeHtml(file.filename)}">×</button>
+        </span>`;
+    }).join('');
 }
 
 function saveComposeSelection() {
@@ -831,7 +855,26 @@ function resetComposeEditor(campaign = null) {
         savedRange: null,
         spellcheck: true,
         designDirty: false,
-        designBaselineHtml: ''
+        designBaselineHtml: '',
+        senderConfig: {
+            profileId: campaign?.senderConfig?.profileId || 'auto',
+            fromName: campaign?.senderConfig?.fromName || '',
+            fromEmail: campaign?.senderConfig?.fromEmail || '',
+            replyTo: campaign?.senderConfig?.replyTo || ''
+        },
+        dynamicConfig: campaign?.dynamicConfig
+            ? {
+                subjectMode: campaign.dynamicConfig.subjectMode === 'dynamic' ? 'dynamic' : 'static',
+                bodyMode: campaign.dynamicConfig.bodyMode === 'dynamic' ? 'dynamic' : 'static',
+                sourceFileName: campaign.dynamicConfig.sourceFileName || '',
+                hasHeader: campaign.dynamicConfig.hasHeader !== false,
+                headers: [...(campaign.dynamicConfig.headers || [])],
+                mapping: [...(campaign.dynamicConfig.mapping || [])],
+                splitCommaNames: campaign.dynamicConfig.splitCommaNames !== false,
+                useImportedRecipients: campaign.dynamicConfig.useImportedRecipients !== false,
+                rows: [...(campaign.dynamicConfig.rows || [])]
+            }
+            : { subjectMode: 'static', bodyMode: 'static', sourceFileName: '', hasHeader: true, headers: [], mapping: [], splitCommaNames: true, useImportedRecipients: true, rows: [] }
     };
 
     const isEdit = Boolean(campaign);
@@ -841,6 +884,19 @@ function resetComposeEditor(campaign = null) {
 
     document.querySelector('#campaign-id').value = campaign?.id || '';
     document.querySelector('#campaign-name').value = campaign?.name || '';
+    const senderProfileSelect = document.querySelector('#campaign-sender-profile');
+    if (senderProfileSelect) {
+        const profiles = Array.isArray(state.settings?.smtpProfiles) ? state.settings.smtpProfiles : [];
+        senderProfileSelect.innerHTML = [
+            `<option value="auto">Auto (Use App Settings)</option>`,
+            ...profiles.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label || p.host)} (${escapeHtml(p.email || 'unconfigured')})</option>`)
+        ].join('');
+        senderProfileSelect.value = state.composeDraft.senderConfig.profileId || 'auto';
+    }
+    document.querySelector('#campaign-sender-name').value = state.composeDraft.senderConfig.fromName || '';
+    document.querySelector('#campaign-sender-email').value = state.composeDraft.senderConfig.fromEmail || '';
+    document.querySelector('#campaign-reply-to').value = state.composeDraft.senderConfig.replyTo || '';
+    updateComposeDynamicBanner();
     const categorySelect = document.querySelector('#campaign-category');
     const targetCategory = campaign?.category || (state.activeCategory === 'All' ? 'All' : state.activeCategory);
     if (targetCategory && ![...categorySelect.options].some((option) => option.value === targetCategory)) {
@@ -922,21 +978,37 @@ function defaultSmtpDraftFromSettings(settings = {}) {
         ? settings.smtpProfiles.map((p) => ({ ...p, password: '' }))
         : fallbackProfiles;
     const autoConfig = ['free', 'custom', 'all'].includes(settings.autoConfig) ? settings.autoConfig : 'free';
+    const validModes = ['serial-all', 'rotate', 'sender-names-rotate', 'sender-names-serial'];
     return {
         autoConfig,
-        deliveryMode: settings.deliveryMode === 'rotate' ? 'rotate' : 'serial-all',
+        deliveryMode: validModes.includes(settings.deliveryMode) ? settings.deliveryMode : 'serial-all',
         activeProfileId: settings.activeProfileId || profiles.find((p) => autoConfig === 'all' || p.kind === autoConfig)?.id || profiles[0].id,
         connections: Number(settings.connections) || 3,
         waitBeforeSending: Number(settings.waitBeforeSending) || 0,
         retryOnError: Number(settings.retryOnError) || 0,
         rotatePerSmtp: Number(settings.rotatePerSmtp ?? 1) || 1,
-        sendingLimitPerMin: Number(settings.sendingLimitPerMin ?? 60),
-        sendingLimitPerHour: Number(settings.sendingLimitPerHour ?? 3600),
         autoDisableSmtp: Number(settings.autoDisableSmtp) || 0,
+        senderNames: Array.isArray(settings.senderNames) ? settings.senderNames : parseSenderNamesInput(settings.senderNames),
+        rotateSenderNames: settings.rotateSenderNames !== false,
+        trackingEnabled: settings.trackingEnabled !== false,
+        trackingBaseUrl: String(settings.trackingBaseUrl || ''),
+        trackingServerUrl: String(settings.trackingServerUrl || ''),
         smtpProfiles: profiles,
         defaultAutoSettings: { ...(settings.defaultAutoSettings || { delayMs: 1000, maxRecipients: 0, stopAfterConsecutiveFailures: 0, skipPreviouslySent: false }) },
         defaultFilterSettings: { ...(settings.defaultFilterSettings || { company: '', city: '', excludedDomains: '', excludedEmails: '' }) }
     };
+}
+
+function parseSenderNamesInput(rawText) {
+    const seen = new Set();
+    const out = [];
+    for (const part of String(rawText || '').split(/[\r\n,]+/)) {
+        const clean = part.trim();
+        if (!clean || seen.has(clean.toLowerCase())) continue;
+        seen.add(clean.toLowerCase());
+        out.push(clean);
+    }
+    return out;
 }
 
 function activeDraftProfile() {
@@ -963,6 +1035,8 @@ function syncProfileEditorToDraft() {
     }
     const previousEmail = profile.email;
     profile.senderName = document.querySelector('#setting-name').value.trim();
+    profile.hourlyLimit = Math.max(0, Math.floor(Number(document.querySelector('#setting-smtp-hourly-limit').value) || 0));
+    profile.dailyLimit = Math.max(0, Math.floor(Number(document.querySelector('#setting-smtp-daily-limit').value) || 0));
     profile.email = document.querySelector('#setting-email').value.trim();
     const enteredUsername = document.querySelector('#setting-username').value.trim();
     if (!enteredUsername || enteredUsername === previousEmail) {
@@ -993,6 +1067,41 @@ function updateConnectionCountDisplay() {
     if (el) el.value = String(activeSmtpCount());
 }
 
+function updateSmtpLimitHighlightAndBanner(profile) {
+    if (!profile) return;
+    const hourlyInput = document.querySelector('#setting-smtp-hourly-limit');
+    const dailyInput = document.querySelector('#setting-smtp-daily-limit');
+    const usage = profile.usage || {};
+    const hourlySent = usage.hourlySent || 0;
+    const dailySent = usage.dailySent || 0;
+    const hourlyLimit = Math.max(0, Math.floor(Number(profile.hourlyLimit) || 0));
+    const dailyLimit = Math.max(0, Math.floor(Number(profile.dailyLimit) || 0));
+    const hourlyReached = hourlyLimit > 0 && hourlySent >= hourlyLimit;
+    const dailyReached = dailyLimit > 0 && dailySent >= dailyLimit;
+
+    hourlyInput.classList.toggle('is-limit-hit', hourlyReached);
+    hourlyInput.closest('.field')?.classList.toggle('is-limit-hit-field', hourlyReached);
+    dailyInput.classList.toggle('is-limit-hit', dailyReached);
+    dailyInput.closest('.field')?.classList.toggle('is-limit-hit-field', dailyReached);
+
+    const hasCreds = Boolean(profile.email && (profile.username || profile.email) && (profile.hasPassword || profile.password));
+    const liveStatus = profile.disabled
+        ? 'Auto-disabled'
+        : (profile.enabled === false
+            ? 'Paused'
+            : (!hasCreds
+                ? 'Needs credentials'
+                : (dailyReached && hourlyReached
+                    ? 'Hourly & Daily limit reached'
+                    : (dailyReached ? 'Daily limit reached' : (hourlyReached ? 'Hourly limit reached' : 'Ready')))));
+    const hrLimitText = hourlyLimit > 0 ? hourlyLimit : '∞';
+    const dayLimitText = dailyLimit > 0 ? dailyLimit : '∞';
+    const bannerEl = document.querySelector('#setting-smtp-usage-banner');
+    const anyHit = hourlyReached || dailyReached || profile.disabled;
+    bannerEl.classList.toggle('is-limit-hit', Boolean(anyHit));
+    bannerEl.innerHTML = `Usage: <span class="${hourlyReached ? 'usage-hit-red' : ''}">${hourlySent}/${hrLimitText} hourly</span> · <span class="${dailyReached ? 'usage-hit-red' : ''}">${dailySent}/${dayLimitText} daily</span> · <span class="${anyHit ? 'usage-hit-red' : ''}">Status: ${escapeHtml(liveStatus)}</span>`;
+}
+
 function renderSmtpProfileEditor() {
     const draft = state.settingsDraft;
     if (!draft) return;
@@ -1014,6 +1123,8 @@ function renderSmtpProfileEditor() {
     labelInput.readOnly = !isRemovable;
 
     document.querySelector('#setting-name').value = profile.senderName || '';
+    document.querySelector('#setting-smtp-hourly-limit').value = String(profile.hourlyLimit || 0);
+    document.querySelector('#setting-smtp-daily-limit').value = String(profile.dailyLimit || 0);
     document.querySelector('#setting-email').value = profile.email || '';
     const hostInput = document.querySelector('#setting-host');
     const portInput = document.querySelector('#setting-port');
@@ -1029,9 +1140,11 @@ function renderSmtpProfileEditor() {
     pwdInput.value = profile.password || '';
     pwdInput.placeholder = profile.hasPassword ? 'Saved (leave blank to keep)' : 'App password or SMTP secret';
     document.querySelector('#setting-profile-enabled').checked = profile.enabled !== false && profile.disabled !== true;
+
+    updateSmtpLimitHighlightAndBanner(profile);
 }
 
-function renderSmtpProfileList() {
+function renderSmtpProfileList({ preserveEditorInputs = false } = {}) {
     const draft = state.settingsDraft;
     if (!draft) return;
     const caption = draft.autoConfig === 'custom'
@@ -1050,12 +1163,28 @@ function renderSmtpProfileList() {
     listEl.innerHTML = visible.map((profile) => {
         const isActive = profile.id === draft.activeProfileId;
         const hasCreds = Boolean(profile.email && (profile.username || profile.email) && (profile.hasPassword || profile.password));
-        const dotClass = profile.disabled
+        const usage = profile.usage || {};
+        const hourlySent = usage.hourlySent || 0;
+        const dailySent = usage.dailySent || 0;
+        const hourlyLimit = Math.max(0, Math.floor(Number(profile.hourlyLimit) || 0));
+        const dailyLimit = Math.max(0, Math.floor(Number(profile.dailyLimit) || 0));
+        const hourlyReached = hourlyLimit > 0 && hourlySent >= hourlyLimit;
+        const dailyReached = dailyLimit > 0 && dailySent >= dailyLimit;
+        const limitReached = hourlyReached || dailyReached;
+        const dotClass = profile.disabled || limitReached
             ? 'is-disabled'
             : (profile.enabled !== false && hasCreds ? 'is-ready' : '');
         const statusText = profile.disabled
             ? 'Auto-disabled'
-            : (profile.enabled === false ? 'Disabled' : (hasCreds ? 'Ready' : 'Needs credentials'));
+            : (profile.enabled === false
+                ? 'Disabled'
+                : (!hasCreds
+                    ? 'Needs credentials'
+                    : (dailyReached && hourlyReached
+                        ? 'Hourly & Daily limit reached'
+                        : (dailyReached ? 'Daily limit reached' : (hourlyReached ? 'Hourly limit reached' : 'Ready')))));
+        const hrText = `${hourlySent}/${hourlyLimit > 0 ? hourlyLimit : '∞'}`;
+        const dayText = `${dailySent}/${dailyLimit > 0 ? dailyLimit : '∞'}`;
         return `<button type="button" class="smtp-profile-card ${isActive ? 'active' : ''}" data-smtp-profile="${escapeHtml(profile.id)}" role="option" aria-selected="${String(isActive)}">
             <div class="smtp-profile-card-top">
                 <span class="smtp-profile-card-name">${escapeHtml(profile.label || profile.host || 'Custom SMTP')}</span>
@@ -1063,15 +1192,19 @@ function renderSmtpProfileList() {
             </div>
             <div class="smtp-profile-card-sub">${escapeHtml(profile.email || profile.host || 'Not configured')}</div>
             <div class="smtp-profile-card-meta">
-                <span>${escapeHtml(profile.host || 'No host')}</span>
+                <span class="${limitReached || profile.disabled ? 'usage-hit-red' : ''}">${escapeHtml(statusText)}</span>
                 <span>·</span>
-                <span>${escapeHtml(statusText)}</span>
+                <span class="smtp-profile-usage"><span class="${hourlyReached ? 'usage-hit-red' : ''}">Hr ${hrText}</span> · <span class="${dailyReached ? 'usage-hit-red' : ''}">Day ${dayText}</span></span>
             </div>
         </button>`;
     }).join('');
 
     updateConnectionCountDisplay();
-    renderSmtpProfileEditor();
+    if (preserveEditorInputs) {
+        updateSmtpLimitHighlightAndBanner(activeDraftProfile());
+    } else {
+        renderSmtpProfileEditor();
+    }
 }
 
 function addSmtpProfile(requestedProvider = null) {
@@ -1137,11 +1270,46 @@ function addSmtpProfile(requestedProvider = null) {
 function syncRotateInputState() {
     const mode = document.querySelector('#setting-delivery-mode').value;
     const rotateInput = document.querySelector('#setting-rotate-per-smtp');
-    const isRotate = mode === 'rotate';
+    const isRotate = mode === 'rotate' || mode === 'sender-names-rotate';
     rotateInput.disabled = !isRotate;
     rotateInput.title = isRotate
         ? 'Number of emails sent per SMTP before rotating to the next sender'
-        : 'Switch Delivery Mode to Rotate to customize rotation interval';
+        : 'Switch Delivery Mode to a Rotate option to customize rotation interval';
+}
+
+function applyLiveSettingsUsageToDraft(freshSettings) {
+    if (!freshSettings || !state.settingsDraft) return;
+    const byId = new Map((freshSettings.smtpProfiles || []).map((p) => [p.id, p]));
+    for (const draftProfile of state.settingsDraft.smtpProfiles) {
+        const live = byId.get(draftProfile.id);
+        if (!live) continue;
+        draftProfile.usage = live.usage;
+        draftProfile.disabled = live.disabled;
+    }
+    if (document.querySelector('#settings-dialog')?.open) {
+        syncProfileEditorToDraft();
+        renderSmtpProfileList({ preserveEditorInputs: true });
+    }
+}
+
+let settingsRefreshTimer = null;
+
+async function refreshSettingsStatus() {
+    try {
+        const fresh = await api.getSettings();
+        state.settings = fresh;
+        renderSender();
+        applyLiveSettingsUsageToDraft(fresh);
+    } catch (_err) {
+        // Ignore transient background refresh failures while modal closes.
+    }
+}
+
+function stopSettingsRefreshTimer() {
+    if (settingsRefreshTimer) {
+        clearInterval(settingsRefreshTimer);
+        settingsRefreshTimer = null;
+    }
 }
 
 function openSettings() {
@@ -1155,14 +1323,19 @@ function openSettings() {
     document.querySelector('#setting-retry-count').value = String(draft.retryOnError);
     document.querySelector('#setting-rotate-per-smtp').value = String(draft.rotatePerSmtp);
     syncRotateInputState();
-    document.querySelector('#setting-limit-min').value = String(draft.sendingLimitPerMin);
-    document.querySelector('#setting-limit-hour').value = String(draft.sendingLimitPerHour);
     document.querySelector('#setting-auto-disable').value = String(draft.autoDisableSmtp);
+    document.querySelector('#setting-sender-names').value = Array.isArray(draft.senderNames) ? draft.senderNames.join('\n') : '';
+    document.querySelector('#setting-rotate-sender-names').checked = draft.rotateSenderNames !== false;
 
     document.querySelector('#setting-auto-delay-ms').value = String(draft.defaultAutoSettings.delayMs ?? 1000);
     document.querySelector('#setting-auto-max-recipients').value = String(draft.defaultAutoSettings.maxRecipients ?? 0);
     document.querySelector('#setting-auto-stop-failures').value = String(draft.defaultAutoSettings.stopAfterConsecutiveFailures ?? 0);
     document.querySelector('#setting-auto-skip-sent').checked = draft.defaultAutoSettings.skipPreviouslySent === true;
+    document.querySelector('#setting-tracking-enabled').checked = draft.trackingEnabled !== false;
+    document.querySelector('#setting-tracking-base-url').value = draft.trackingBaseUrl || '';
+    document.querySelector('#setting-tracking-server-note').textContent = draft.trackingServerUrl
+        ? `Built-in local open-tracking endpoint active at ${draft.trackingServerUrl}/track/open/<id>.gif`
+        : 'Local open-tracking server starts automatically with the app.';
 
     document.querySelector('#setting-filter-company').value = draft.defaultFilterSettings.company || '';
     document.querySelector('#setting-filter-city').value = draft.defaultFilterSettings.city || '';
@@ -1173,23 +1346,37 @@ function openSettings() {
     document.querySelector('#smtp-result').textContent = '';
     document.querySelector('#smtp-result').classList.remove('error');
     showDialog('settings-dialog');
+
+    void refreshSettingsStatus();
+    stopSettingsRefreshTimer();
+    settingsRefreshTimer = setInterval(() => {
+        if (!document.querySelector('#settings-dialog')?.open) {
+            stopSettingsRefreshTimer();
+            return;
+        }
+        void refreshSettingsStatus();
+    }, 10000);
 }
 
 function settingsFromForm() {
     syncProfileEditorToDraft();
     const draft = state.settingsDraft || defaultSmtpDraftFromSettings(state.settings);
     const selectedAutoConfig = document.querySelector('#setting-auto-config').value;
+    const selectedDeliveryMode = document.querySelector('#setting-delivery-mode').value;
+    const validModes = ['serial-all', 'rotate', 'sender-names-rotate', 'sender-names-serial'];
     return {
         autoConfig: ['free', 'custom', 'all'].includes(selectedAutoConfig) ? selectedAutoConfig : 'free',
-        deliveryMode: document.querySelector('#setting-delivery-mode').value === 'rotate' ? 'rotate' : 'serial-all',
+        deliveryMode: validModes.includes(selectedDeliveryMode) ? selectedDeliveryMode : 'serial-all',
         activeProfileId: draft.activeProfileId,
         connections: activeSmtpCount(draft),
         waitBeforeSending: Number(document.querySelector('#setting-wait-seconds').value) || 0,
         retryOnError: Number(document.querySelector('#setting-retry-count').value) || 0,
         rotatePerSmtp: Number(document.querySelector('#setting-rotate-per-smtp').value) || 1,
-        sendingLimitPerMin: Number(document.querySelector('#setting-limit-min').value) || 0,
-        sendingLimitPerHour: Number(document.querySelector('#setting-limit-hour').value) || 0,
         autoDisableSmtp: Number(document.querySelector('#setting-auto-disable').value) || 0,
+        senderNames: parseSenderNamesInput(document.querySelector('#setting-sender-names').value),
+        rotateSenderNames: document.querySelector('#setting-rotate-sender-names').checked,
+        trackingEnabled: document.querySelector('#setting-tracking-enabled').checked,
+        trackingBaseUrl: document.querySelector('#setting-tracking-base-url').value.trim(),
         smtpProfiles: draft.smtpProfiles,
         defaultAutoSettings: {
             delayMs: Number(document.querySelector('#setting-auto-delay-ms').value),
@@ -1260,11 +1447,21 @@ async function startCampaignById(campaignId) {
         return;
     }
     const sendersCount = Math.max(1, configuredActiveSenders().length);
-    const deliveryMode = state.settings?.deliveryMode === 'rotate' ? 'rotate' : 'serial-all';
+    const deliveryMode = state.settings?.deliveryMode || 'serial-all';
     const rotateEvery = Math.max(1, Number(state.settings?.rotatePerSmtp ?? 1) || 1);
-    const totalEmails = deliveryMode === 'rotate' ? recipients.length : recipients.length * sendersCount;
+    const globalNames = Array.isArray(state.settings?.senderNames) ? state.settings.senderNames : [];
+    const expandNamesCount = (state.settings?.rotateSenderNames === true && globalNames.length > 0) ? globalNames.length : 1;
+
+    let totalEmails = recipients.length * sendersCount;
     let promptText = `Send “${campaign.subject}” to ${recipients.length} opted-in contact${recipients.length === 1 ? '' : 's'}?`;
-    if (sendersCount > 1) {
+    if (deliveryMode === 'sender-names-rotate') {
+        totalEmails = recipients.length * expandNamesCount;
+        promptText = `Send “${campaign.subject}” to ${recipients.length} opted-in contact${recipients.length === 1 ? '' : 's'} × ${expandNamesCount} sender name${expandNamesCount === 1 ? '' : 's'} (${totalEmails} emails total, rotating across ${sendersCount} active SMTP${sendersCount === 1 ? '' : 's'})?`;
+    } else if (deliveryMode === 'sender-names-serial') {
+        totalEmails = recipients.length * sendersCount * expandNamesCount;
+        promptText = `Send “${campaign.subject}” to ${recipients.length} opted-in contact${recipients.length === 1 ? '' : 's'} × ${sendersCount} SMTP${sendersCount === 1 ? '' : 's'} × ${expandNamesCount} sender name${expandNamesCount === 1 ? '' : 's'} (${totalEmails} emails total)?`;
+    } else if (sendersCount > 1) {
+        totalEmails = deliveryMode === 'rotate' ? recipients.length : recipients.length * sendersCount;
         promptText = deliveryMode === 'rotate'
             ? `Send “${campaign.subject}” to ${recipients.length} opted-in contact${recipients.length === 1 ? '' : 's'} (rotating across ${sendersCount} active senders every ${rotateEvery} email${rotateEvery === 1 ? '' : 's'})?`
             : `Send “${campaign.subject}” to ${recipients.length} opted-in contact${recipients.length === 1 ? '' : 's'} from ${sendersCount} active senders serially (${totalEmails} emails total)?`;
@@ -1322,6 +1519,7 @@ document.addEventListener('click', async (event) => {
                 showMessage('Stopping after the current message…');
             }
             if (action === 'settings') openSettings();
+            if (action === 'dashboard') await openDashboard();
             if (action === 'menu-file') showMessage('Use the toolbar to manage contacts and campaigns.');
             if (action === 'menu-edit') document.querySelector('#contact-search').focus();
             if (action === 'menu-tools') openSettings();
@@ -1341,6 +1539,12 @@ document.addEventListener('click', async (event) => {
     if (!event.target.closest('.um-gear-wrap')) closeGearPopover();
     if (!event.target.closest('.compose-menu-group') && !event.target.closest('.compose-split-wrap') && !event.target.closest('#compose-tip-template-btn')) {
         closeComposeMenus();
+    }
+
+    const previewAttachIdx = event.target.closest('[data-preview-attachment]')?.dataset.previewAttachment;
+    if (previewAttachIdx !== undefined) {
+        const file = state.composeDraft.attachments[Number(previewAttachIdx)];
+        if (file) void openAttachmentPreview(file);
     }
 
     const removeAttachIdx = event.target.closest('[data-remove-attachment]')?.dataset.removeAttachment;
@@ -1804,18 +2008,36 @@ async function saveComposeCampaign(startImmediately = false) {
         ? textEl.value.trim()
         : htmlToPlainTextClient(html);
 
-    if (!subject) {
-        showComposeError('Enter a subject before saving.');
+    const dyn = state.composeDraft.dynamicConfig || {};
+    const hasDynSubject = dyn.subjectMode === 'dynamic' && Array.isArray(dyn.rows) && dyn.rows.some((r) => r?.subject);
+    const hasDynBody = dyn.bodyMode === 'dynamic' && Array.isArray(dyn.rows) && dyn.rows.some((r) => r?.body);
+
+    if (!subject && !hasDynSubject) {
+        showComposeError('Enter a subject (or map a dynamic Subject column) before saving.');
         document.querySelector('#campaign-subject').focus();
         return;
     }
-    if ((mode === 'text' && !body) || (mode !== 'text' && !html && !body)) {
-        showComposeError('Write a message before saving.');
+    if (!hasDynBody && ((mode === 'text' && !body) || (mode !== 'text' && !html && !body))) {
+        showComposeError('Write a message (or map a dynamic Body column) before saving.');
         if (mode === 'design') designEl.focus();
         else if (mode === 'html') htmlEl.focus();
         else textEl.focus();
         return;
     }
+
+    const invalidAttach = (state.composeDraft.attachments || []).find((a) => a.valid === false);
+    if (invalidAttach) {
+        showComposeError(`Remove invalid attachment “${invalidAttach.filename}”: ${invalidAttach.error}`);
+        return;
+    }
+
+    const senderConfig = {
+        profileId: document.querySelector('#campaign-sender-profile')?.value || 'auto',
+        fromName: document.querySelector('#campaign-sender-name')?.value.trim() || '',
+        fromEmail: document.querySelector('#campaign-sender-email')?.value.trim() || '',
+        replyTo: document.querySelector('#campaign-reply-to')?.value.trim() || ''
+    };
+    state.composeDraft.senderConfig = senderConfig;
 
     try {
         const savedId = state.composeDraft.id || undefined;
@@ -1827,7 +2049,9 @@ async function saveComposeCampaign(startImmediately = false) {
             html,
             body,
             mode,
-            attachments: state.composeDraft.attachments
+            attachments: state.composeDraft.attachments,
+            senderConfig,
+            dynamicConfig: dyn
         });
         state.selectedCampaignId = savedId || state.campaigns[0]?.id || null;
         hideDialog('campaign-dialog');
@@ -1920,6 +2144,7 @@ function renderCampaignReport(campaign) {
     const progress = Math.max(0, Math.min(100, Number(campaign.progress) || 0));
     document.querySelector('#report-total').textContent = String(campaign.total || 0);
     document.querySelector('#report-sent').textContent = String(campaign.sent || 0);
+    document.querySelector('#report-opened').textContent = String(campaign.opened || 0);
     document.querySelector('#report-failed').textContent = String(campaign.failed || 0);
     document.querySelector('#report-progress').textContent = `${progress}%`;
 
@@ -1939,7 +2164,9 @@ function renderCampaignReport(campaign) {
     const allResults = Array.isArray(campaign.results) ? campaign.results : [];
     const filtered = state.reportFilter === 'all'
         ? allResults
-        : allResults.filter((entry) => entry.status === state.reportFilter);
+        : (state.reportFilter === 'opened'
+            ? allResults.filter((entry) => entry.opened === true)
+            : allResults.filter((entry) => entry.status === state.reportFilter));
 
     const tbody = document.querySelector('#report-results-body');
     const emptyEl = document.querySelector('#report-empty');
@@ -1948,13 +2175,17 @@ function renderCampaignReport(campaign) {
         ? 'No delivery attempts recorded for this campaign yet.'
         : `No ${state.reportFilter} deliveries in this campaign.`;
 
-    tbody.innerHTML = filtered.map((entry, idx) => `<tr>
+    tbody.innerHTML = filtered.map((entry, idx) => {
+        const senderLabel = entry.fromName ? `${entry.fromName} <${entry.from || ''}>` : (entry.from || '—');
+        const statusText = entry.opened ? `${entry.status} · opened` : entry.status;
+        return `<tr>
         <td>${String(idx + 1).padStart(2, '0')}</td>
-        <td title="${escapeHtml(entry.from || '—')}">${escapeHtml(entry.from || '—')}</td>
+        <td title="${escapeHtml(senderLabel)}">${escapeHtml(senderLabel)}</td>
         <td class="email-cell" title="${escapeHtml(entry.email)}">${escapeHtml(entry.email)}</td>
-        <td class="${entry.status === 'sent' ? 'consent-yes' : 'consent-no'}">${escapeHtml(entry.status)}</td>
-        <td title="${escapeHtml(entry.error || 'Delivered')}">${escapeHtml(entry.error || 'Delivered')}</td>
-    </tr>`).join('');
+        <td class="${entry.status === 'sent' ? 'consent-yes' : 'consent-no'}">${escapeHtml(statusText)}</td>
+        <td title="${escapeHtml(entry.error || 'Delivered')}">${escapeHtml(entry.error || (entry.openedAt ? `Opened ${formatDateTimeCell(entry.openedAt)}` : 'Delivered'))}</td>
+    </tr>`;
+    }).join('');
 
     document.querySelector('#report-restart-btn').disabled = campaign.status === 'sending';
 }
@@ -2713,7 +2944,9 @@ document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
 
 document.querySelector('#setting-delivery-mode').addEventListener('change', () => {
     if (!state.settingsDraft) return;
-    state.settingsDraft.deliveryMode = document.querySelector('#setting-delivery-mode').value === 'rotate' ? 'rotate' : 'serial-all';
+    const val = document.querySelector('#setting-delivery-mode').value;
+    const validModes = ['serial-all', 'rotate', 'sender-names-rotate', 'sender-names-serial'];
+    state.settingsDraft.deliveryMode = validModes.includes(val) ? val : 'serial-all';
     syncRotateInputState();
 });
 
@@ -2764,13 +2997,591 @@ document.querySelector('#setting-secure').addEventListener('change', (event) => 
     renderSmtpProfileList();
 });
 
-['#setting-profile-label', '#setting-email', '#setting-host', '#setting-port', '#setting-username', '#setting-profile-enabled'].forEach((selector) => {
+['#setting-profile-label', '#setting-name', '#setting-smtp-hourly-limit', '#setting-smtp-daily-limit', '#setting-email', '#setting-host', '#setting-port', '#setting-username', '#setting-profile-enabled'].forEach((selector) => {
     const el = document.querySelector(selector);
-    el?.addEventListener(selector === '#setting-profile-enabled' ? 'change' : 'input', () => {
+    const evt = selector === '#setting-profile-enabled' ? 'change' : 'input';
+    el?.addEventListener(evt, () => {
         syncProfileEditorToDraft();
-        renderSmtpProfileList();
+        renderSmtpProfileList({ preserveEditorInputs: true });
     });
 });
+
+document.querySelector('#setting-sender-names')?.addEventListener('input', () => {
+    if (!state.settingsDraft) return;
+    state.settingsDraft.senderNames = parseSenderNamesInput(document.querySelector('#setting-sender-names').value);
+});
+
+document.querySelector('#setting-rotate-sender-names')?.addEventListener('change', (event) => {
+    if (!state.settingsDraft) return;
+    state.settingsDraft.rotateSenderNames = event.target.checked;
+});
+
+document.querySelector('#setting-upload-sender-names-btn').addEventListener('click', async () => {
+    try {
+        const res = await api.pickSenderNames();
+        if (res.cancelled) return;
+        const currentNames = parseSenderNamesInput(document.querySelector('#setting-sender-names').value);
+        const merged = parseSenderNamesInput([...currentNames, ...(res.names || [])].join('\n'));
+        document.querySelector('#setting-sender-names').value = merged.join('\n');
+        if (state.settingsDraft) state.settingsDraft.senderNames = merged;
+        showMessage(`Loaded ${res.names?.length || 0} sender name(s) from ${res.fileName} into global pool.`);
+    } catch (error) {
+        displayError(error);
+    }
+});
+
+// --- Dynamic Campaign Content & Personalization ---
+function updateComposeDynamicBanner() {
+    const dyn = state.composeDraft.dynamicConfig || {};
+    const banner = document.querySelector('#compose-dynamic-banner');
+    const summary = document.querySelector('#compose-dynamic-summary');
+    const rowCount = Array.isArray(dyn.rows) ? dyn.rows.length : 0;
+    const isActive = dyn.subjectMode === 'dynamic' || dyn.bodyMode === 'dynamic' || rowCount > 0;
+    banner.hidden = !isActive;
+    if (isActive) {
+        const parts = [];
+        if (dyn.sourceFileName) parts.push(`Dataset: ${dyn.sourceFileName} (${rowCount} rows)`);
+        if (dyn.subjectMode === 'dynamic') parts.push('Dynamic Subject');
+        if (dyn.bodyMode === 'dynamic') parts.push('Dynamic Body');
+        summary.textContent = parts.join(' · ') || 'Dynamic personalization active';
+    }
+}
+
+function suggestDynamicRole(header) {
+    const h = String(header || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
+    if (['email', 'emailaddress', 'mail', 'to'].includes(h)) return 'email';
+    if (['name', 'fullname', 'recipient', 'recipients'].includes(h)) return 'name';
+    if (['firstname', 'fname'].includes(h)) return 'firstName';
+    if (['lastname', 'lname', 'surname'].includes(h)) return 'lastName';
+    if (['subject', 'emailsubject', 'title'].includes(h)) return 'subject';
+    if (['body', 'content', 'message', 'html', 'emailbody'].includes(h)) return 'body';
+    return 'custom';
+}
+
+function renderDynamicMappingModal() {
+    const d = state.dynamicDraft;
+    const rows = Array.isArray(d.rows) ? d.rows : [];
+    const hasHeader = document.querySelector('#dyn-has-header').checked;
+    const headers = rows.length > 0
+        ? (hasHeader ? rows[0].map((c, i) => String(c || '').trim() || `col_${i + 1}`) : rows[0].map((_, i) => `col_${i + 1}`))
+        : (d.headers || []);
+    d.headers = headers;
+
+    if (d.mapping.length !== headers.length) {
+        d.mapping = headers.map((h) => suggestDynamicRole(h));
+    }
+
+    const roles = [
+        ['custom', 'Custom variable {{col}}'],
+        ['email', 'Recipient Email'],
+        ['name', 'Recipient Name(s)'],
+        ['firstName', 'First Name'],
+        ['lastName', 'Last Name'],
+        ['subject', 'Dynamic Subject'],
+        ['body', 'Dynamic Body']
+    ];
+
+    document.querySelector('#dyn-mapping-grid').innerHTML = headers.map((h, idx) => `
+        <div class="dyn-map-card">
+            <strong>${escapeHtml(h)}</strong>
+            <select class="um-input" data-dyn-col="${idx}">
+                ${roles.map(([val, lbl]) => `<option value="${val}" ${d.mapping[idx] === val ? 'selected' : ''}>${lbl}</option>`).join('')}
+            </select>
+        </div>
+    `).join('');
+
+    const chips = ['{{name}}', '{{email}}', ...headers.map((h) => `{{${h}}}`)];
+    document.querySelector('#dyn-placeholder-chips').innerHTML = [...new Set(chips)]
+        .slice(0, 18)
+        .map((tag) => `<span class="dyn-chip">${escapeHtml(tag)}</span>`)
+        .join('');
+
+    const dataRows = hasHeader ? rows.slice(1) : rows;
+    document.querySelector('#dyn-preview-head').innerHTML = headers.length
+        ? `<tr>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('')}</tr>`
+        : '';
+    document.querySelector('#dyn-preview-body').innerHTML = dataRows.slice(0, 6).map((row) =>
+        `<tr>${headers.map((_h, idx) => `<td>${escapeHtml(row[idx] || '')}</td>`).join('')}</tr>`
+    ).join('');
+}
+
+function openDynamicCampaignModal() {
+    const dyn = state.composeDraft.dynamicConfig || {};
+    state.dynamicDraft = {
+        sourceFileName: dyn.sourceFileName || '',
+        sheets: [],
+        activeSheetIndex: 0,
+        rows: dyn.rawRows || [],
+        headers: dyn.headers || [],
+        mapping: [...(dyn.mapping || [])],
+        hasHeader: dyn.hasHeader !== false
+    };
+    document.querySelector('#dyn-source-file').textContent = dyn.sourceFileName
+        ? `${dyn.sourceFileName} (${(dyn.rows || []).length} mapped rows)`
+        : 'No dynamic dataset loaded';
+    document.querySelector('#dyn-sheet-wrap').hidden = true;
+    document.querySelector('#dyn-subject-mode').value = dyn.subjectMode || 'static';
+    document.querySelector('#dyn-body-mode').value = dyn.bodyMode || 'static';
+    document.querySelector('#dyn-has-header').checked = dyn.hasHeader !== false;
+    document.querySelector('#dyn-split-comma-names').checked = dyn.splitCommaNames !== false;
+    document.querySelector('#dyn-use-imported-recipients').checked = dyn.useImportedRecipients !== false;
+    renderDynamicMappingModal();
+    showDialog('dynamic-campaign-dialog');
+}
+
+document.querySelector('#compose-dynamic-btn').addEventListener('click', openDynamicCampaignModal);
+document.querySelector('#compose-dynamic-edit-btn').addEventListener('click', openDynamicCampaignModal);
+
+document.querySelector('#dyn-import-btn').addEventListener('click', async () => {
+    try {
+        const res = await api.pickDynamicSource();
+        if (res.cancelled) return;
+        if (res.kind === 'document') {
+            if (res.isHtml) {
+                document.querySelector('#compose-html-editor').value = res.text;
+                document.querySelector('#compose-design-editor').innerHTML = sanitizeEditorHtml(res.text);
+                syncDesignBaseline();
+                switchComposeMode('design');
+            } else {
+                document.querySelector('#compose-text-editor').value = res.text;
+                switchComposeMode('text');
+            }
+            hideDialog('dynamic-campaign-dialog');
+            showMessage(`Loaded content from ${res.fileName} into editor.`);
+            return;
+        }
+        const sheets = res.sheets || [];
+        state.dynamicDraft.sourceFileName = res.fileName;
+        state.dynamicDraft.sheets = sheets;
+        state.dynamicDraft.activeSheetIndex = 0;
+        state.dynamicDraft.rows = sheets[0]?.rows || [];
+        state.dynamicDraft.mapping = [];
+        document.querySelector('#dyn-source-file').textContent = `${res.fileName} (${Math.max(0, state.dynamicDraft.rows.length - 1)} rows)`;
+        const sheetWrap = document.querySelector('#dyn-sheet-wrap');
+        const sheetSelect = document.querySelector('#dyn-sheet-select');
+        sheetWrap.hidden = sheets.length <= 1;
+        sheetSelect.innerHTML = sheets.map((s, idx) => `<option value="${idx}">${escapeHtml(s.name)}</option>`).join('');
+        renderDynamicMappingModal();
+    } catch (error) {
+        displayError(error);
+    }
+});
+
+document.querySelector('#dyn-sheet-select').addEventListener('change', (event) => {
+    const idx = Number(event.target.value) || 0;
+    const sheet = state.dynamicDraft.sheets[idx];
+    if (!sheet) return;
+    state.dynamicDraft.activeSheetIndex = idx;
+    state.dynamicDraft.rows = sheet.rows || [];
+    state.dynamicDraft.mapping = [];
+    renderDynamicMappingModal();
+});
+
+document.querySelector('#dyn-has-header').addEventListener('change', renderDynamicMappingModal);
+document.querySelector('#dyn-mapping-grid').addEventListener('change', (event) => {
+    const idx = event.target.dataset.dynCol;
+    if (idx !== undefined) state.dynamicDraft.mapping[Number(idx)] = event.target.value;
+});
+
+document.querySelector('#dyn-clear-btn').addEventListener('click', () => {
+    state.composeDraft.dynamicConfig = { subjectMode: 'static', bodyMode: 'static', sourceFileName: '', hasHeader: true, headers: [], mapping: [], splitCommaNames: true, useImportedRecipients: true, rows: [] };
+    updateComposeDynamicBanner();
+    hideDialog('dynamic-campaign-dialog');
+    showMessage('Campaign reset to static subject & body.');
+});
+
+document.querySelector('#dynamic-campaign-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    try {
+        const hasHeader = document.querySelector('#dyn-has-header').checked;
+        const splitCommaNames = document.querySelector('#dyn-split-comma-names').checked;
+        const rows = state.dynamicDraft.rows || [];
+        const mapped = rows.length > 0
+            ? await api.mapDynamicRows({ rows, hasHeader, mapping: state.dynamicDraft.mapping, splitCommaNames })
+            : (state.composeDraft.dynamicConfig?.rows || []);
+        state.composeDraft.dynamicConfig = {
+            subjectMode: document.querySelector('#dyn-subject-mode').value === 'dynamic' ? 'dynamic' : 'static',
+            bodyMode: document.querySelector('#dyn-body-mode').value === 'dynamic' ? 'dynamic' : 'static',
+            sourceFileName: state.dynamicDraft.sourceFileName,
+            hasHeader,
+            headers: state.dynamicDraft.headers,
+            mapping: [...state.dynamicDraft.mapping],
+            splitCommaNames,
+            useImportedRecipients: document.querySelector('#dyn-use-imported-recipients').checked,
+            rawRows: rows,
+            rows: mapped
+        };
+        updateComposeDynamicBanner();
+        hideDialog('dynamic-campaign-dialog');
+        showMessage(`Dynamic configuration applied (${mapped.length} rows).`);
+    } catch (error) {
+        displayError(error);
+    }
+});
+
+// --- Personalized Email Pre-Send Preview & Attachment Preview ---
+function applyPersonalizationClient(template, recipient = {}, dynamicRow = null) {
+    const first = String(recipient.firstName || '').trim();
+    const last = String(recipient.lastName || '').trim();
+    const full = `${first} ${last}`.trim() || String(recipient.name || dynamicRow?.name || '').trim();
+    const map = {
+        email: String(recipient.email || dynamicRow?.email || ''),
+        firstname: first,
+        lastname: last,
+        fullname: full,
+        name: full || first || String(recipient.email || dynamicRow?.email || ''),
+        company: String(recipient.company || ''),
+        city: String(recipient.city || ''),
+        phone: String(recipient.phone || ''),
+        website: String(recipient.website || '')
+    };
+    const addVars = (obj) => {
+        if (!obj || typeof obj !== 'object') return;
+        for (const [k, v] of Object.entries(obj)) {
+            const clean = String(k || '').trim();
+            if (!clean) continue;
+            map[clean.toLowerCase()] = String(v ?? '');
+            map[clean.toLowerCase().replace(/[\s_-]+/g, '')] = String(v ?? '');
+        }
+    };
+    addVars(recipient.customFields);
+    addVars(dynamicRow?.vars || dynamicRow);
+    return String(template || '').replace(/\{\{\s*([^{}]+?)\s*\}\}|\{([a-zA-Z0-9_ .-]+)\}/g, (m, dbl, sgl) => {
+        const raw = (dbl !== undefined ? dbl : sgl) || '';
+        const lower = raw.trim().toLowerCase();
+        const norm = lower.replace(/[\s_-]+/g, '');
+        if (Object.prototype.hasOwnProperty.call(map, lower)) return map[lower];
+        if (Object.prototype.hasOwnProperty.call(map, norm)) return map[norm];
+        return m;
+    });
+}
+
+function renderEmailPreviewStep() {
+    const { items, index } = state.previewState;
+    const item = items[index] || {};
+    document.querySelector('#preview-counter').textContent = `Recipient ${index + 1} of ${items.length}`;
+    document.querySelector('#preview-prev-btn').disabled = index <= 0;
+    document.querySelector('#preview-next-btn').disabled = index >= items.length - 1;
+    document.querySelector('#preview-from').textContent = item.from || '—';
+    document.querySelector('#preview-to').textContent = item.to || '—';
+    document.querySelector('#preview-subject').textContent = item.subject || '(No subject)';
+    document.querySelector('#preview-attachments').textContent = item.attachmentsText || 'None';
+
+    const frame = document.querySelector('#preview-html-frame');
+    const textPre = document.querySelector('#preview-text-body');
+    if (item.isHtml) {
+        frame.hidden = false;
+        textPre.hidden = true;
+        frame.srcdoc = item.bodyHtml || '';
+    } else {
+        frame.hidden = true;
+        textPre.hidden = false;
+        textPre.textContent = item.bodyText || '';
+    }
+}
+
+document.querySelector('#compose-preview-btn').addEventListener('click', () => {
+    const dyn = state.composeDraft.dynamicConfig || {};
+    const subjectTpl = document.querySelector('#campaign-subject').value.trim();
+    const mode = state.composeDraft.mode;
+    const rawHtml = currentComposeHtml();
+    const rawText = mode === 'text' ? document.querySelector('#compose-text-editor').value : htmlToPlainTextClient(rawHtml);
+
+    const category = document.querySelector('#campaign-category').value || 'All';
+    const eligible = state.contacts.filter((c) => c.consent === true && c.status === 'active' && (category === 'All' || c.category === category));
+    const dynRows = Array.isArray(dyn.rows) ? dyn.rows : [];
+    const recipients = (dynRows.some((r) => r.email) && dyn.useImportedRecipients !== false)
+        ? dynRows.filter((r) => r.email).map((r) => ({ email: r.email, firstName: r.firstName, lastName: r.lastName, name: r.name, dynamicRow: r }))
+        : (eligible.length > 0 ? eligible.map((c, i) => ({ ...c, dynamicRow: dynRows[i % (dynRows.length || 1)] || null })) : [{ email: 'sample@example.com', firstName: 'Alex', lastName: 'Morgan', company: 'Acme Co', city: 'Mumbai', dynamicRow: dynRows[0] || null }]);
+
+    const profiles = Array.isArray(state.settings?.smtpProfiles) ? state.settings.smtpProfiles : [];
+    const selectedPid = document.querySelector('#campaign-sender-profile')?.value || 'auto';
+    const activeSenders = profiles.filter((p) =>
+        (selectedPid && selectedPid !== 'auto' ? p.id === selectedPid : (state.settings?.autoConfig === 'all' || p.kind === state.settings?.autoConfig))
+        && p.enabled !== false && p.disabled !== true && p.email
+    );
+    const customFromName = document.querySelector('#campaign-sender-name')?.value.trim() || '';
+    const customFromEmail = document.querySelector('#campaign-sender-email')?.value.trim() || '';
+    const attachList = (state.composeDraft.attachments || []).map((a) => `${a.filename} (${formatFileSize(a.size)})`).join(', ') || 'None';
+
+    const globalPool = Array.isArray(state.settings?.senderNames) ? state.settings.senderNames : [];
+    const rotateGlobal = state.settings?.rotateSenderNames !== false && globalPool.length > 0;
+    const deliveryMode = state.settings?.deliveryMode || 'serial-all';
+    const rotatePerSmtp = Math.max(1, Number(state.settings?.rotatePerSmtp ?? 1) || 1);
+    const previewPlan = [];
+    if (deliveryMode === 'sender-names-rotate' && rotateGlobal) {
+        let slot = 0;
+        for (const r of recipients) {
+            for (const name of globalPool) {
+                const sender = activeSenders[Math.floor(slot / rotatePerSmtp) % (activeSenders.length || 1)] || { senderName: 'ZenMailer', email: 'sender@example.com' };
+                previewPlan.push({ recipient: r, sender, fromName: customFromName || name });
+                slot += 1;
+            }
+        }
+    } else if (deliveryMode === 'sender-names-serial' && rotateGlobal) {
+        for (const r of recipients) {
+            for (const sender of (activeSenders.length ? activeSenders : [{ senderName: 'ZenMailer', email: 'sender@example.com' }])) {
+                for (const name of globalPool) {
+                    previewPlan.push({ recipient: r, sender, fromName: customFromName || name });
+                }
+            }
+        }
+    } else {
+        recipients.forEach((r, idx) => {
+            const sender = activeSenders[idx % (activeSenders.length || 1)] || { senderName: 'ZenMailer', email: 'sender@example.com' };
+            const fromName = customFromName || (rotateGlobal ? globalPool[idx % globalPool.length] : (sender.senderName || sender.email));
+            previewPlan.push({ recipient: r, sender, fromName });
+        });
+    }
+
+    state.previewState.items = previewPlan.slice(0, 50).map(({ recipient, sender, fromName }) => {
+        const fromEmail = customFromEmail || sender.email;
+        const dynRow = recipient.dynamicRow || null;
+        const subjSrc = (dyn.subjectMode === 'dynamic' && dynRow?.subject) ? dynRow.subject : subjectTpl;
+        const usesDynBody = dyn.bodyMode === 'dynamic' && dynRow?.body;
+        const bodySrc = usesDynBody ? dynRow.body : (mode === 'text' ? rawText : rawHtml);
+        const rendered = applyPersonalizationClient(bodySrc, recipient, dynRow);
+        const isHtml = usesDynBody ? /<\s*(html|body|div|p|table|span|br|h[1-6])\b/i.test(rendered) : mode !== 'text';
+        return {
+            from: `${fromName} <${fromEmail}>`,
+            to: recipient.email,
+            subject: applyPersonalizationClient(subjSrc, recipient, dynRow),
+            isHtml,
+            bodyHtml: isHtml ? rendered : '',
+            bodyText: isHtml ? '' : rendered,
+            attachmentsText: attachList
+        };
+    });
+    state.previewState.index = 0;
+    renderEmailPreviewStep();
+    showDialog('compose-preview-dialog');
+});
+
+document.querySelector('#preview-prev-btn').addEventListener('click', () => {
+    if (state.previewState.index > 0) {
+        state.previewState.index -= 1;
+        renderEmailPreviewStep();
+    }
+});
+
+document.querySelector('#preview-next-btn').addEventListener('click', () => {
+    if (state.previewState.index < state.previewState.items.length - 1) {
+        state.previewState.index += 1;
+        renderEmailPreviewStep();
+    }
+});
+
+async function openAttachmentPreview(file) {
+    try {
+        const res = await api.readAttachmentPreview({ path: file.path });
+        document.querySelector('#att-preview-title').textContent = res.filename;
+        document.querySelector('#att-preview-meta').textContent = `${res.ext.toUpperCase()} · ${formatFileSize(res.size)}`;
+        const img = document.querySelector('#att-preview-image');
+        const pdf = document.querySelector('#att-preview-pdf');
+        const textPre = document.querySelector('#att-preview-text');
+        const empty = document.querySelector('#att-preview-empty');
+        img.hidden = true;
+        pdf.hidden = true;
+        textPre.hidden = true;
+        empty.hidden = true;
+
+        if (res.kind === 'image' && res.dataUrl) {
+            img.src = res.dataUrl;
+            img.hidden = false;
+        } else if (res.ext === 'pdf' && res.dataUrl) {
+            pdf.src = res.dataUrl;
+            pdf.hidden = false;
+        } else if (res.text !== undefined) {
+            textPre.textContent = res.text || '(Empty document)';
+            textPre.hidden = false;
+        } else {
+            empty.hidden = false;
+        }
+        showDialog('attachment-preview-dialog');
+    } catch (error) {
+        displayError(error);
+    }
+}
+
+// --- Real-Time Email Tracking & Reporting Dashboard ---
+function renderDashboardCharts(summary) {
+    const m = summary.metrics;
+    const total = Math.max(1, m.delivered + m.failed + m.inProgress);
+    const segments = [
+        { label: 'Opened', value: m.opened, color: '#5865f2' },
+        { label: 'Delivered (Unread)', value: m.unopened, color: '#10a37f' },
+        { label: 'Bounced / Rejected / Failed', value: m.failed, color: '#e5484d' },
+        { label: 'In Progress', value: m.inProgress, color: '#d97706' }
+    ];
+    let offset = 0;
+    const radius = 52;
+    const circumference = 2 * Math.PI * radius;
+    const arcs = segments.map((seg) => {
+        const len = (seg.value / total) * circumference;
+        const dash = `${len.toFixed(1)} ${(circumference - len).toFixed(1)}`;
+        const arc = `<circle cx="70" cy="70" r="${radius}" fill="none" stroke="${seg.color}" stroke-width="18" stroke-dasharray="${dash}" stroke-dashoffset="${(-offset).toFixed(1)}" transform="rotate(-90 70 70)"/>`;
+        offset += len;
+        return arc;
+    }).join('');
+    document.querySelector('#dash-breakdown-chart').innerHTML = `
+        <div style="display:flex;align-items:center;gap:18px;width:100%;justify-content:center;">
+            <svg width="140" height="140" viewBox="0 0 140 140">
+                <circle cx="70" cy="70" r="${radius}" fill="none" stroke="rgba(148,163,184,0.18)" stroke-width="18"/>
+                ${arcs}
+                <text x="70" y="67" text-anchor="middle" fill="currentColor" font-size="18" font-weight="700">${m.openRate}%</text>
+                <text x="70" y="83" text-anchor="middle" fill="currentColor" opacity="0.65" font-size="10">Open rate</text>
+            </svg>
+            <div style="display:grid;gap:6px;font-size:12px;">
+                ${segments.map((s) => `<div style="display:flex;align-items:center;gap:7px;"><span style="width:10px;height:10px;border-radius:3px;background:${s.color};display:inline-block;"></span><span>${escapeHtml(s.label)}: <strong>${s.value}</strong></span></div>`).join('')}
+            </div>
+        </div>`;
+
+    const series = summary.dailySeries || [];
+    if (series.length === 0) {
+        document.querySelector('#dash-daily-chart').innerHTML = '<span class="muted-copy">No dated activity recorded yet.</span>';
+        return;
+    }
+    const maxVal = Math.max(1, ...series.map((d) => Math.max(d.delivered + d.failed, d.opened)));
+    const w = 420;
+    const h = 160;
+    const step = w / series.length;
+    const barW = Math.max(8, Math.min(22, step * 0.34));
+    const bars = series.map((d, i) => {
+        const x0 = i * step + step * 0.18;
+        const delH = Math.round((d.delivered / maxVal) * 115);
+        const opnH = Math.round((d.opened / maxVal) * 115);
+        return `
+            <rect x="${x0.toFixed(1)}" y="${130 - delH}" width="${barW.toFixed(1)}" height="${delH}" rx="3" fill="#10a37f"><title>${d.date}: ${d.delivered} delivered</title></rect>
+            <rect x="${(x0 + barW + 2).toFixed(1)}" y="${130 - opnH}" width="${barW.toFixed(1)}" height="${opnH}" rx="3" fill="#5865f2"><title>${d.date}: ${d.opened} opened</title></rect>
+            <text x="${(x0 + barW).toFixed(1)}" y="148" text-anchor="middle" fill="currentColor" opacity="0.65" font-size="9">${d.date.slice(5)}</text>`;
+    }).join('');
+    document.querySelector('#dash-daily-chart').innerHTML = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="185">${bars}</svg>`;
+}
+
+function dashboardFiltersFromUI() {
+    return {
+        dateFrom: document.querySelector('#dash-date-from').value || '',
+        dateTo: document.querySelector('#dash-date-to').value || '',
+        campaignId: document.querySelector('#dash-campaign-filter').value || '',
+        smtpId: document.querySelector('#dash-smtp-filter').value || '',
+        status: document.querySelector('#dash-status-filter').value || 'all'
+    };
+}
+
+async function refreshDashboard() {
+    const summary = await api.getAnalyticsSummary(dashboardFiltersFromUI());
+    const m = summary.metrics;
+    document.querySelector('#dash-kpi-sent').textContent = String(m.totalSent);
+    document.querySelector('#dash-kpi-delivered').textContent = String(m.delivered);
+    document.querySelector('#dash-kpi-opened').textContent = String(m.opened);
+    document.querySelector('#dash-kpi-open-rate').textContent = `${m.openRate}% open rate`;
+    document.querySelector('#dash-kpi-unopened').textContent = String(m.unopened);
+    document.querySelector('#dash-kpi-inprogress').textContent = String(m.inProgress);
+    document.querySelector('#dash-kpi-failed').textContent = String(m.failed);
+    document.querySelector('#dash-kpi-bounce-breakdown').textContent = `${m.bounced} bounced · ${m.rejected} rejected`;
+
+    renderDashboardCharts(summary);
+
+    document.querySelector('#dash-campaigns-body').innerHTML = summary.campaignReports.map((c) => `<tr>
+        <td>${escapeHtml(c.subject)}</td>
+        <td>${escapeHtml(c.status)}</td>
+        <td class="consent-yes">${c.delivered}</td>
+        <td>${c.opened}</td>
+        <td>${c.unopened}</td>
+        <td>${c.openRate}%</td>
+        <td class="consent-no">${c.failed} (${c.bounced} bounced)</td>
+        <td>${c.inProgress}</td>
+    </tr>`).join('') || '<tr><td colspan="8" class="muted-copy">No campaign data for selected filters.</td></tr>';
+
+    document.querySelector('#dash-smtp-body').innerHTML = summary.smtpReports.map((s) => `<tr>
+        <td>${escapeHtml(s.label)}</td>
+        <td>${escapeHtml(s.email)}</td>
+        <td>${escapeHtml(s.statusText)}</td>
+        <td>${s.hourlySent}/${s.hourlyLimit || '∞'}</td>
+        <td>${s.dailySent}/${s.dailyLimit || '∞'}</td>
+        <td class="consent-yes">${s.delivered}</td>
+        <td>${s.opened}</td>
+        <td class="consent-no">${s.failed} (${s.bounced} bounced)</td>
+    </tr>`).join('') || '<tr><td colspan="8" class="muted-copy">No SMTP activity recorded.</td></tr>';
+
+    document.querySelector('#dash-logs-body').innerHTML = summary.logs.map((r) => `<tr>
+        <td>${escapeHtml(formatDateTimeCell(r.timestamp))}</td>
+        <td>${escapeHtml(r.campaignSubject || '—')}</td>
+        <td>${escapeHtml(r.fromName ? `${r.fromName} <${r.fromEmail || ''}>` : (r.fromEmail || '—'))}</td>
+        <td class="email-cell">${escapeHtml(r.toEmail)}</td>
+        <td class="${r.status === 'sent' ? 'consent-yes' : 'consent-no'}">${escapeHtml(r.status === 'failed' && r.failureKind ? r.failureKind : r.status)}</td>
+        <td>${r.opened ? `Opened (${r.openedCount || 1}x)` : (r.status === 'sent' ? 'Unread' : '—')}</td>
+        <td title="${escapeHtml(r.error || '')}">${escapeHtml(r.error || 'Delivered')}</td>
+    </tr>`).join('') || '<tr><td colspan="7" class="muted-copy">No email activity logs found.</td></tr>';
+}
+
+function switchDashboardTab(tab) {
+    state.dashboardTab = tab;
+    document.querySelectorAll('[data-dash-tab]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.dashTab === tab);
+    });
+    ['overview', 'campaigns', 'smtp', 'logs'].forEach((name) => {
+        document.querySelector(`#dash-panel-${name}`).hidden = name !== tab;
+    });
+}
+
+async function openDashboard() {
+    const campaignSelect = document.querySelector('#dash-campaign-filter');
+    campaignSelect.innerHTML = [
+        '<option value="">All campaigns</option>',
+        ...state.campaigns.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.subject || c.name || 'Untitled')}</option>`)
+    ].join('');
+    const smtpSelect = document.querySelector('#dash-smtp-filter');
+    const profiles = Array.isArray(state.settings?.smtpProfiles) ? state.settings.smtpProfiles : [];
+    smtpSelect.innerHTML = [
+        '<option value="">All SMTP accounts</option>',
+        ...profiles.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label || p.host)} (${escapeHtml(p.email || '—')})</option>`)
+    ].join('');
+    switchDashboardTab('overview');
+    await refreshDashboard();
+    showDialog('dashboard-dialog');
+}
+
+document.querySelectorAll('[data-dash-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => switchDashboardTab(btn.dataset.dashTab));
+});
+
+['#dash-date-from', '#dash-date-to', '#dash-campaign-filter', '#dash-smtp-filter', '#dash-status-filter'].forEach((sel) => {
+    document.querySelector(sel)?.addEventListener('change', () => { void refreshDashboard(); });
+});
+
+document.querySelector('#dash-refresh-btn').addEventListener('click', () => { void refreshDashboard(); });
+
+async function triggerReportExport(format, scope = 'dashboard') {
+    try {
+        const filters = scope === 'campaign'
+            ? { campaignId: state.reportCampaignId || '' }
+            : dashboardFiltersFromUI();
+        const res = await api.exportAnalyticsReport({ format, scope, filters });
+        if (!res.cancelled) showMessage(`Report exported to ${res.filePath}`);
+    } catch (error) {
+        displayError(error);
+    }
+}
+
+document.querySelector('#dash-export-csv-btn').addEventListener('click', () => triggerReportExport('csv', 'dashboard'));
+document.querySelector('#dash-export-xlsx-btn').addEventListener('click', () => triggerReportExport('xlsx', 'dashboard'));
+document.querySelector('#report-export-csv-btn').addEventListener('click', () => triggerReportExport('csv', 'campaign'));
+document.querySelector('#report-export-xlsx-btn').addEventListener('click', () => triggerReportExport('xlsx', 'campaign'));
+
+api.onAnalyticsUpdate(() => {
+    if (document.querySelector('#dashboard-dialog').open) {
+        void refreshDashboard();
+    }
+});
+
+api.onSettingsUpdate((freshSettings) => {
+    state.settings = freshSettings || {};
+    renderSender();
+    applyLiveSettingsUsageToDraft(state.settings);
+});
+
+document.querySelector('#settings-dialog')?.addEventListener('close', stopSettingsRefreshTimer);
 
 document.querySelector('#settings-form').addEventListener('submit', async (event) => {
     event.preventDefault();

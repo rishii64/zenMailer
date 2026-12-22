@@ -380,18 +380,80 @@ function buildSerialDeliveryQueue(recipients, senders, options = {}) {
     return queue;
 }
 
+const VALID_DELIVERY_MODES = new Set(['serial-all', 'rotate', 'sender-names-rotate', 'sender-names-serial']);
+
+function normalizeDeliveryMode(mode) {
+    return VALID_DELIVERY_MODES.has(mode) ? mode : 'serial-all';
+}
+
 function buildDeliveryQueue(recipients, senders, options = {}) {
     if (!Array.isArray(recipients) || !Array.isArray(senders) || senders.length === 0) return [];
-    const mode = options.mode === 'rotate' ? 'rotate' : 'serial-all';
+    const mode = normalizeDeliveryMode(options.mode);
     if (mode === 'serial-all') {
         return buildSerialDeliveryQueue(recipients, senders, options);
     }
 
     const rotatePerSmtp = Math.max(1, Math.floor(Number(options.rotatePerSmtp ?? 1) || 1));
     const skipPreviouslySent = options.skipPreviouslySent === true;
+    const prevResults = Array.isArray(options.previousResults) ? options.previousResults : [];
+
+    if (mode === 'sender-names-rotate' || mode === 'sender-names-serial') {
+        const rawNames = Array.isArray(options.senderNames)
+            ? options.senderNames.join('\n')
+            : options.senderNames;
+        const parsedNames = options.rotateSenderNames === true ? parseSenderNamesText(rawNames) : [];
+        const namesPool = parsedNames.length > 0 ? parsedNames : [null];
+
+        const sentByRecipientAndName = new Set();
+        const sentByTriple = new Set();
+        if (skipPreviouslySent) {
+            for (const entry of prevResults) {
+                if (!entry || entry.status !== 'sent' || !entry.email) continue;
+                const toEmail = String(entry.email).trim().toLowerCase();
+                const fromEmail = String(entry.from || '').trim().toLowerCase();
+                const fromName = String(entry.fromName || '').trim().toLowerCase();
+                sentByRecipientAndName.add(`${toEmail}::${fromName}`);
+                sentByTriple.add(`${toEmail}::${fromEmail}::${fromName}`);
+            }
+        }
+
+        const queue = [];
+        if (mode === 'sender-names-rotate') {
+            let slotIndex = 0;
+            for (const recipient of recipients) {
+                const toEmail = String(recipient?.email || '').trim().toLowerCase();
+                for (const name of namesPool) {
+                    const nameKey = String(name || '').trim().toLowerCase();
+                    if (skipPreviouslySent && sentByRecipientAndName.has(`${toEmail}::${nameKey}`)) {
+                        continue;
+                    }
+                    const sender = senders[Math.floor(slotIndex / rotatePerSmtp) % senders.length];
+                    slotIndex += 1;
+                    queue.push({ recipient, sender, ...(name ? { fromName: name } : {}) });
+                }
+            }
+            return queue;
+        }
+
+        for (const recipient of recipients) {
+            const toEmail = String(recipient?.email || '').trim().toLowerCase();
+            for (const sender of senders) {
+                const fromEmail = String(sender?.email || sender?.profile?.email || '').trim().toLowerCase();
+                for (const name of namesPool) {
+                    const nameKey = String(name || '').trim().toLowerCase();
+                    if (skipPreviouslySent && sentByTriple.has(`${toEmail}::${fromEmail}::${nameKey}`)) {
+                        continue;
+                    }
+                    queue.push({ recipient, sender, ...(name ? { fromName: name } : {}) });
+                }
+            }
+        }
+        return queue;
+    }
+
     const sentRecipients = new Set();
-    if (skipPreviouslySent && Array.isArray(options.previousResults)) {
-        for (const entry of options.previousResults) {
+    if (skipPreviouslySent) {
+        for (const entry of prevResults) {
             if (entry && entry.status === 'sent' && entry.email) {
                 sentRecipients.add(String(entry.email).trim().toLowerCase());
             }
@@ -417,14 +479,20 @@ async function sendSequentially(items, options) {
         const rawItem = items[index];
         const recipient = rawItem?.recipient || rawItem;
         const resolvedSender = options.resolveSender ? options.resolveSender(rawItem) : rawItem?.sender;
-        const item = rawItem?.recipient ? { recipient, sender: resolvedSender } : recipient;
+        const item = rawItem?.recipient ? { ...rawItem, recipient, sender: resolvedSender } : recipient;
         const senderEmail = String(resolvedSender?.email || resolvedSender?.profile?.email || '').trim();
+        const profileId = String(resolvedSender?.profile?.id || '').trim();
         let result;
         try {
-            await options.send(item);
+            const sendOutput = await options.send(item);
+            const resolvedFromName = String(sendOutput?.fromName || resolvedSender?.fromName || '').trim();
+            const trackingId = String(sendOutput?.trackingId || '').trim();
             result = {
                 email: recipient.email,
                 ...(senderEmail ? { from: senderEmail } : {}),
+                ...(resolvedFromName ? { fromName: resolvedFromName } : {}),
+                ...(profileId ? { profileId } : {}),
+                ...(trackingId ? { trackingId } : {}),
                 status: 'sent',
                 error: ''
             };
@@ -432,7 +500,9 @@ async function sendSequentially(items, options) {
             result = {
                 email: recipient.email,
                 ...(senderEmail ? { from: senderEmail } : {}),
+                ...(profileId ? { profileId } : {}),
                 status: 'failed',
+                failureKind: classifyDeliveryFailure(error),
                 error: error.message || 'Delivery failed'
             };
         }
@@ -447,15 +517,620 @@ async function sendSequentially(items, options) {
     return results;
 }
 
+const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
+    'jpg', 'jpeg', 'png', 'gif', 'webp',
+    'pdf', 'doc', 'docx', 'xls', 'xlsx',
+    'csv', 'txt', 'rtf', 'odt', 'ods', 'ppt', 'pptx', 'zip'
+]);
+const MAX_ATTACHMENT_FILE_BYTES = 15 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENTS_BYTES = 25 * 1024 * 1024;
+
+function parseSenderNamesText(text) {
+    const seen = new Set();
+    const names = [];
+    for (const part of String(text || '').split(/[\r\n,]+/)) {
+        const clean = part.trim();
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        names.push(clean);
+    }
+    return names;
+}
+
+function resolveProfileSenderNames(profile = {}) {
+    const seen = new Set();
+    const names = [];
+    const candidates = [profile.senderName, ...(Array.isArray(profile.senderNames) ? profile.senderNames : [])];
+    for (const candidate of candidates) {
+        const clean = String(candidate || '').trim();
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        names.push(clean);
+    }
+    if (names.length === 0 && profile.email) {
+        names.push(String(profile.email).trim());
+    }
+    return names;
+}
+
+function nextSenderName(profile = {}, cursor = 0) {
+    const names = resolveProfileSenderNames(profile);
+    if (names.length === 0) return { name: '', nextCursor: 0 };
+    if (profile.rotateSenderNames === false || names.length === 1) {
+        return { name: names[0], nextCursor: cursor };
+    }
+    const safeIndex = Math.abs(Math.floor(Number(cursor) || 0)) % names.length;
+    return {
+        name: names[safeIndex],
+        nextCursor: (safeIndex + 1) % names.length
+    };
+}
+
+function resolveSenderNameForSend(profile = {}, globalSettings = {}, cursor = 0) {
+    const rawPool = Array.isArray(globalSettings.senderNames)
+        ? globalSettings.senderNames.join('\n')
+        : globalSettings.senderNames;
+    const globalPool = parseSenderNamesText(rawPool);
+    const rotateGlobal = globalSettings.rotateSenderNames === true;
+
+    if (rotateGlobal && globalPool.length > 0) {
+        const safeIndex = Math.abs(Math.floor(Number(cursor) || 0)) % globalPool.length;
+        return {
+            name: globalPool[safeIndex],
+            nextCursor: (safeIndex + 1) % globalPool.length
+        };
+    }
+
+    const staticName = String(profile.senderName || '').trim()
+        || String(profile.email || '').trim();
+    return {
+        name: staticName,
+        nextCursor: cursor
+    };
+}
+
+function computeSmtpUsage(profile = {}, logs = [], nowMs = Date.now()) {
+    const hourCutoff = nowMs - 3600 * 1000;
+    const dayCutoff = nowMs - 24 * 3600 * 1000;
+    const profileId = String(profile.id || '');
+    const profileEmail = String(profile.email || '').trim().toLowerCase();
+
+    let hourlySent = 0;
+    let dailySent = 0;
+    let totalSent = 0;
+    let totalFailed = 0;
+
+    for (const entry of Array.isArray(logs) ? logs : []) {
+        if (!entry) continue;
+        const matchesId = profileId && entry.profileId === profileId;
+        const matchesEmail = !entry.profileId && profileEmail && String(entry.fromEmail || entry.from || '').trim().toLowerCase() === profileEmail;
+        if (!matchesId && !matchesEmail) continue;
+
+        if (entry.status === 'sent') {
+            totalSent += 1;
+            const ts = Date.parse(entry.timestamp || '');
+            if (!Number.isNaN(ts)) {
+                if (ts >= dayCutoff) dailySent += 1;
+                if (ts >= hourCutoff) hourlySent += 1;
+            }
+        } else if (entry.status === 'failed') {
+            totalFailed += 1;
+        }
+    }
+
+    const hourlyLimit = Math.max(0, Math.floor(Number(profile.hourlyLimit) || 0));
+    const dailyLimit = Math.max(0, Math.floor(Number(profile.dailyLimit) || 0));
+    const hourlyReached = hourlyLimit > 0 && hourlySent >= hourlyLimit;
+    const dailyReached = dailyLimit > 0 && dailySent >= dailyLimit;
+    const hasCreds = Boolean(profile.host && profile.email && (profile.hasPassword || profile.passwordEncrypted || profile.password));
+
+    let statusText = 'Ready';
+    if (profile.disabled) statusText = 'Auto-disabled';
+    else if (profile.enabled === false) statusText = 'Paused';
+    else if (!hasCreds) statusText = 'Needs credentials';
+    else if (dailyReached) statusText = 'Daily limit reached';
+    else if (hourlyReached) statusText = 'Hourly limit reached';
+
+    return {
+        hourlySent,
+        dailySent,
+        totalSent,
+        totalFailed,
+        hourlyLimit,
+        dailyLimit,
+        hourlyRemaining: hourlyLimit > 0 ? Math.max(0, hourlyLimit - hourlySent) : null,
+        dailyRemaining: dailyLimit > 0 ? Math.max(0, dailyLimit - dailySent) : null,
+        limitReached: hourlyReached || dailyReached,
+        statusText
+    };
+}
+
+function applyPersonalizationTags(template, recipient = {}, dynamicRow = null) {
+    const first = String(recipient.firstName || '').trim();
+    const last = String(recipient.lastName || '').trim();
+    const full = `${first} ${last}`.trim() || String(recipient.name || dynamicRow?.name || '').trim();
+    const replacements = {
+        email: String(recipient.email || dynamicRow?.email || ''),
+        firstname: first || splitFullName(full).firstName,
+        lastname: last || splitFullName(full).lastName,
+        fullname: full,
+        name: full || first || String(recipient.email || dynamicRow?.email || ''),
+        company: String(recipient.company || ''),
+        city: String(recipient.city || ''),
+        phone: String(recipient.phone || ''),
+        website: String(recipient.website || '')
+    };
+
+    const addCustomMap = (source) => {
+        if (!source || typeof source !== 'object') return;
+        for (const [key, val] of Object.entries(source)) {
+            const clean = String(key || '').trim();
+            if (!clean) continue;
+            const valueStr = String(val ?? '');
+            replacements[clean.toLowerCase()] = valueStr;
+            replacements[normalizeHeader(clean)] = valueStr;
+        }
+    };
+
+    addCustomMap(recipient.customFields);
+    addCustomMap(dynamicRow?.vars || dynamicRow?.customFields || dynamicRow);
+
+    return String(template || '').replace(/\{\{\s*([^{}]+?)\s*\}\}|\{([a-zA-Z0-9_ .-]+)\}/g, (match, dblKey, sglKey) => {
+        const rawKey = (dblKey !== undefined ? dblKey : sglKey) || '';
+        const lower = rawKey.trim().toLowerCase();
+        const normalized = normalizeHeader(rawKey);
+        if (Object.prototype.hasOwnProperty.call(replacements, lower)) return replacements[lower];
+        if (Object.prototype.hasOwnProperty.call(replacements, normalized)) return replacements[normalized];
+        return match;
+    });
+}
+
+function mapDynamicCampaignData(rows, options = {}) {
+    if (!Array.isArray(rows) || rows.length === 0) return [];
+    const hasHeader = options.hasHeader !== false;
+    const headers = hasHeader
+        ? (rows[0] || []).map((cell, idx) => String(cell || '').trim() || `col_${idx + 1}`)
+        : (rows[0] || []).map((_cell, idx) => `col_${idx + 1}`);
+    const mapping = Array.isArray(options.mapping) ? options.mapping : [];
+    const dataRows = hasHeader ? rows.slice(1) : rows;
+    const mapped = [];
+
+    for (const cells of dataRows) {
+        if (!Array.isArray(cells) || cells.every((c) => !String(c || '').trim())) continue;
+        const entry = {
+            email: '',
+            name: '',
+            firstName: '',
+            lastName: '',
+            subject: '',
+            body: '',
+            vars: {}
+        };
+        const rawNamesList = [];
+        const rawEmailsList = [];
+
+        headers.forEach((headerName, idx) => {
+            const val = String(cells[idx] ?? '').trim();
+            const role = mapping[idx] || 'custom';
+            if (val) entry.vars[headerName] = val;
+
+            if (role === 'email') {
+                for (const piece of val.split(/[;,]+/)) {
+                    const parsed = extractEmailAndName(piece);
+                    if (parsed.email) {
+                        rawEmailsList.push(parsed.email);
+                        if (parsed.name) rawNamesList.push(parsed.name);
+                    }
+                }
+            } else if (role === 'name') {
+                if (val.includes(',') && rawEmailsList.length > 1) {
+                    val.split(',').map((s) => s.trim()).filter(Boolean).forEach((s) => rawNamesList.push(s));
+                } else if (val) {
+                    entry.name = val;
+                }
+            } else if (role === 'firstName') {
+                entry.firstName = val;
+            } else if (role === 'lastName') {
+                entry.lastName = val;
+            } else if (role === 'subject') {
+                entry.subject = val;
+            } else if (role === 'body') {
+                entry.body = val;
+            }
+        });
+
+        if (rawEmailsList.length > 1) {
+            rawEmailsList.forEach((email, pos) => {
+                const pairedName = rawNamesList[pos] || entry.name || '';
+                const split = splitFullName(pairedName);
+                mapped.push({
+                    ...entry,
+                    email,
+                    name: pairedName,
+                    firstName: entry.firstName || split.firstName,
+                    lastName: entry.lastName || split.lastName,
+                    vars: { ...entry.vars, email, name: pairedName }
+                });
+            });
+            continue;
+        }
+
+        if (rawEmailsList[0]) entry.email = rawEmailsList[0];
+        if (!entry.name && rawNamesList[0]) entry.name = rawNamesList[0];
+        if (!entry.name && (entry.firstName || entry.lastName)) {
+            entry.name = `${entry.firstName} ${entry.lastName}`.trim();
+        }
+        if (entry.name && !entry.firstName && !entry.lastName) {
+            const split = splitFullName(entry.name);
+            entry.firstName = split.firstName;
+            entry.lastName = split.lastName;
+        }
+
+        // If a comma-separated recipient names column was mapped without multiple emails, expand rows per recipient name cleanly
+        if (!entry.email && entry.name && entry.name.includes(',') && options.splitCommaNames !== false) {
+            for (const singleName of entry.name.split(',').map((s) => s.trim()).filter(Boolean)) {
+                const split = splitFullName(singleName);
+                mapped.push({
+                    ...entry,
+                    name: singleName,
+                    firstName: split.firstName,
+                    lastName: split.lastName,
+                    vars: { ...entry.vars, name: singleName }
+                });
+            }
+            continue;
+        }
+
+        mapped.push(entry);
+    }
+
+    return mapped;
+}
+
+function classifyAttachmentType(filename = '') {
+    const ext = String(filename || '').split('.').pop().toLowerCase();
+    if (['jpg', 'jpeg', 'png', 'gif', 'webp'].includes(ext)) return 'image';
+    if (ext === 'pdf') return 'pdf';
+    if (['doc', 'docx', 'odt', 'rtf', 'txt', 'csv'].includes(ext)) return 'document';
+    if (['xls', 'xlsx', 'ods'].includes(ext)) return 'spreadsheet';
+    return 'file';
+}
+
+function validateAttachments(attachments = []) {
+    const items = Array.isArray(attachments) ? attachments : [];
+    const errors = [];
+    let totalSize = 0;
+
+    const validated = items.map((item) => {
+        const filename = String(item?.filename || item?.path || '').split(/[/\\]/).pop() || 'file';
+        const ext = filename.includes('.') ? filename.split('.').pop().toLowerCase() : '';
+        const size = Math.max(0, Number(item?.size) || 0);
+        totalSize += size;
+
+        let fileError = '';
+        if (!ext || !ALLOWED_ATTACHMENT_EXTENSIONS.has(ext)) {
+            fileError = `Unsupported format (.${ext || 'unknown'})`;
+        } else if (size > MAX_ATTACHMENT_FILE_BYTES) {
+            fileError = `Exceeds 15 MB per-file limit`;
+        } else if (item?.missing) {
+            fileError = 'File not found on disk';
+        }
+        if (fileError) errors.push(`${filename}: ${fileError}`);
+
+        return {
+            ...item,
+            filename,
+            ext,
+            kind: classifyAttachmentType(filename),
+            size,
+            valid: !fileError,
+            error: fileError
+        };
+    });
+
+    if (totalSize > MAX_TOTAL_ATTACHMENTS_BYTES) {
+        errors.push(`Total attachment size (${(totalSize / (1024 * 1024)).toFixed(1)} MB) exceeds 25 MB limit.`);
+    }
+
+    return {
+        valid: errors.length === 0,
+        errors,
+        totalSize,
+        items: validated
+    };
+}
+
+function classifyDeliveryFailure(error) {
+    const code = Number(error?.responseCode || 0);
+    const msg = String(error?.message || error || '').toLowerCase();
+    if (
+        code === 550 || code === 551 || code === 552 || code === 553
+        || /\b(bounce|bounced|user unknown|no such user|mailbox full|mailbox unavailable|does not exist|undeliverable|address rejected)\b/.test(msg)
+    ) {
+        return 'bounced';
+    }
+    if (
+        code === 554 || code === 535 || code === 530 || code === 451 || code === 421
+        || /\b(reject|rejected|spam|blocked|denied|policy|blacklist|auth|authentication|limit reached|auto-disabled)\b/.test(msg)
+    ) {
+        return 'rejected';
+    }
+    return 'failed';
+}
+
+function computeAnalyticsSummary({ campaigns = [], smtpProfiles = [], deliveryLogs = [], filters = {} } = {}) {
+    const fromMs = filters.dateFrom ? Date.parse(`${filters.dateFrom}T00:00:00.000Z`) : null;
+    const toMs = filters.dateTo ? Date.parse(`${filters.dateTo}T23:59:59.999Z`) : null;
+    const campaignFilter = String(filters.campaignId || '').trim();
+    const smtpFilter = String(filters.smtpId || '').trim();
+    const statusFilter = String(filters.status || 'all').trim().toLowerCase();
+
+    // Synthesize fallback logs if older campaigns have results without deliveryLogs entries
+    const knownTrackingOrKeys = new Set();
+    const normalizedLogs = [];
+    for (const log of Array.isArray(deliveryLogs) ? deliveryLogs : []) {
+        if (!log) continue;
+        const key = log.trackingId || `${log.campaignId || ''}::${log.fromEmail || log.from || ''}::${log.email || log.toEmail || ''}::${log.timestamp || ''}`;
+        knownTrackingOrKeys.add(key);
+        normalizedLogs.push(log);
+    }
+
+    for (const campaign of Array.isArray(campaigns) ? campaigns : []) {
+        for (const r of Array.isArray(campaign.results) ? campaign.results : []) {
+            const key = r.trackingId || `${campaign.id}::${r.from || ''}::${r.email || ''}`;
+            const exists = normalizedLogs.some((l) =>
+                (r.trackingId && l.trackingId === r.trackingId)
+                || (l.campaignId === campaign.id && l.toEmail === r.email && (!r.from || l.fromEmail === r.from))
+            );
+            if (!exists && !knownTrackingOrKeys.has(key)) {
+                normalizedLogs.push({
+                    id: key,
+                    trackingId: r.trackingId || '',
+                    timestamp: r.timestamp || campaign.finishedAt || campaign.startedAt || campaign.updatedAt || '',
+                    campaignId: campaign.id,
+                    campaignSubject: campaign.subject || campaign.name || 'Untitled',
+                    profileId: r.profileId || '',
+                    fromEmail: r.from || '',
+                    fromName: r.fromName || '',
+                    toEmail: r.email || '',
+                    status: r.status || 'failed',
+                    failureKind: r.status === 'failed' ? (r.failureKind || classifyDeliveryFailure(r.error)) : '',
+                    error: r.error || '',
+                    opened: r.opened === true,
+                    openedAt: r.openedAt || '',
+                    openedCount: Number(r.openedCount) || (r.opened ? 1 : 0)
+                });
+            }
+        }
+    }
+
+    const filteredLogs = normalizedLogs.filter((entry) => {
+        if (campaignFilter && entry.campaignId !== campaignFilter) return false;
+        if (smtpFilter && entry.profileId !== smtpFilter && entry.fromEmail !== smtpFilter) return false;
+        if (fromMs !== null || toMs !== null) {
+            const ts = Date.parse(entry.timestamp || '');
+            if (Number.isNaN(ts)) return false;
+            if (fromMs !== null && ts < fromMs) return false;
+            if (toMs !== null && ts > toMs) return false;
+        }
+        if (statusFilter !== 'all') {
+            if (statusFilter === 'opened' && !(entry.status === 'sent' && entry.opened)) return false;
+            if (statusFilter === 'unopened' && !(entry.status === 'sent' && !entry.opened)) return false;
+            if (statusFilter === 'delivered' && entry.status !== 'sent') return false;
+            if (statusFilter === 'failed' && entry.status !== 'failed') return false;
+            if (statusFilter === 'bounced' && !(entry.status === 'failed' && entry.failureKind === 'bounced')) return false;
+            if (statusFilter === 'rejected' && !(entry.status === 'failed' && entry.failureKind === 'rejected')) return false;
+        }
+        return true;
+    }).sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+
+    let delivered = 0;
+    let opened = 0;
+    let failed = 0;
+    let bounced = 0;
+    let rejected = 0;
+
+    for (const entry of filteredLogs) {
+        if (entry.status === 'sent') {
+            delivered += 1;
+            if (entry.opened) opened += 1;
+        } else if (entry.status === 'failed') {
+            failed += 1;
+            const kind = entry.failureKind || classifyDeliveryFailure(entry.error);
+            if (kind === 'bounced') bounced += 1;
+            else if (kind === 'rejected') rejected += 1;
+        }
+    }
+
+    let inProgress = 0;
+    for (const campaign of Array.isArray(campaigns) ? campaigns : []) {
+        if (campaignFilter && campaign.id !== campaignFilter) continue;
+        if (campaign.status === 'sending') {
+            const completed = (Number(campaign.sent) || 0) + (Number(campaign.failed) || 0);
+            inProgress += Math.max(0, (Number(campaign.total) || 0) - completed);
+        }
+    }
+
+    const totalSent = filteredLogs.length;
+    const unopened = Math.max(0, delivered - opened);
+
+    const campaignMap = new Map();
+    for (const c of Array.isArray(campaigns) ? campaigns : []) {
+        if (campaignFilter && c.id !== campaignFilter) continue;
+        campaignMap.set(c.id, {
+            id: c.id,
+            subject: c.subject || c.name || 'Untitled',
+            status: c.status || 'draft',
+            total: 0,
+            delivered: 0,
+            opened: 0,
+            unopened: 0,
+            failed: 0,
+            bounced: 0,
+            rejected: 0,
+            inProgress: c.status === 'sending' ? Math.max(0, (c.total || 0) - ((c.sent || 0) + (c.failed || 0))) : 0,
+            updatedAt: c.finishedAt || c.startedAt || c.updatedAt || ''
+        });
+    }
+    for (const entry of filteredLogs) {
+        if (!campaignMap.has(entry.campaignId)) {
+            campaignMap.set(entry.campaignId, {
+                id: entry.campaignId || 'unknown',
+                subject: entry.campaignSubject || 'Campaign',
+                status: 'finished',
+                total: 0,
+                delivered: 0,
+                opened: 0,
+                unopened: 0,
+                failed: 0,
+                bounced: 0,
+                rejected: 0,
+                inProgress: 0,
+                updatedAt: entry.timestamp || ''
+            });
+        }
+        const row = campaignMap.get(entry.campaignId);
+        row.total += 1;
+        if (entry.status === 'sent') {
+            row.delivered += 1;
+            if (entry.opened) row.opened += 1;
+        } else if (entry.status === 'failed') {
+            row.failed += 1;
+            const kind = entry.failureKind || classifyDeliveryFailure(entry.error);
+            if (kind === 'bounced') row.bounced += 1;
+            else if (kind === 'rejected') row.rejected += 1;
+        }
+    }
+    const campaignReports = [...campaignMap.values()].map((r) => ({
+        ...r,
+        unopened: Math.max(0, r.delivered - r.opened),
+        openRate: r.delivered > 0 ? Math.round((r.opened / r.delivered) * 100) : 0
+    }));
+
+    const smtpMap = new Map();
+    for (const profile of Array.isArray(smtpProfiles) ? smtpProfiles : []) {
+        if (smtpFilter && profile.id !== smtpFilter && profile.email !== smtpFilter) continue;
+        const usage = computeSmtpUsage(profile, deliveryLogs);
+        smtpMap.set(profile.id || profile.email, {
+            id: profile.id,
+            label: profile.label || profile.host || profile.email,
+            email: profile.email || '—',
+            hourlySent: usage.hourlySent,
+            hourlyLimit: usage.hourlyLimit,
+            dailySent: usage.dailySent,
+            dailyLimit: usage.dailyLimit,
+            statusText: usage.statusText,
+            delivered: 0,
+            opened: 0,
+            failed: 0,
+            bounced: 0
+        });
+    }
+    for (const entry of filteredLogs) {
+        const key = entry.profileId || entry.fromEmail || 'unknown';
+        if (!smtpMap.has(key)) {
+            smtpMap.set(key, {
+                id: key,
+                label: entry.fromEmail || 'SMTP',
+                email: entry.fromEmail || '—',
+                hourlySent: 0,
+                hourlyLimit: 0,
+                dailySent: 0,
+                dailyLimit: 0,
+                statusText: 'Historical',
+                delivered: 0,
+                opened: 0,
+                failed: 0,
+                bounced: 0
+            });
+        }
+        const s = smtpMap.get(key);
+        if (entry.status === 'sent') {
+            s.delivered += 1;
+            if (entry.opened) s.opened += 1;
+        } else if (entry.status === 'failed') {
+            s.failed += 1;
+            if ((entry.failureKind || classifyDeliveryFailure(entry.error)) === 'bounced') s.bounced += 1;
+        }
+    }
+
+    const dailyMap = new Map();
+    for (const entry of filteredLogs) {
+        const day = String(entry.timestamp || '').slice(0, 10) || 'Unknown';
+        if (!dailyMap.has(day)) dailyMap.set(day, { date: day, delivered: 0, opened: 0, failed: 0 });
+        const d = dailyMap.get(day);
+        if (entry.status === 'sent') {
+            d.delivered += 1;
+            if (entry.opened) d.opened += 1;
+        } else if (entry.status === 'failed') {
+            d.failed += 1;
+        }
+    }
+    const dailySeries = [...dailyMap.values()]
+        .filter((d) => d.date !== 'Unknown')
+        .sort((a, b) => a.date.localeCompare(b.date))
+        .slice(-14);
+
+    return {
+        metrics: {
+            totalSent,
+            delivered,
+            opened,
+            unopened,
+            inProgress,
+            failed,
+            bounced,
+            rejected,
+            openRate: delivered > 0 ? Math.round((opened / delivered) * 100) : 0
+        },
+        campaignReports,
+        smtpReports: [...smtpMap.values()],
+        dailySeries,
+        logs: filteredLogs.slice(0, 500)
+    };
+}
+
+function buildCsvReport(rows, columns) {
+    const escapeCell = (value) => {
+        const str = String(value ?? '');
+        return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+    };
+    const headerLine = columns.map((col) => escapeCell(col.label)).join(',');
+    const bodyLines = (Array.isArray(rows) ? rows : []).map((row) =>
+        columns.map((col) => escapeCell(typeof col.get === 'function' ? col.get(row) : row?.[col.key])).join(',')
+    );
+    return [headerLine, ...bodyLines].join('\r\n');
+}
+
 module.exports = {
+    ALLOWED_ATTACHMENT_EXTENSIONS,
+    MAX_ATTACHMENT_FILE_BYTES,
+    MAX_TOTAL_ATTACHMENTS_BYTES,
+    applyPersonalizationTags,
+    buildCsvReport,
     buildDeliveryQueue,
     buildSerialDeliveryQueue,
+    classifyAttachmentType,
+    classifyDeliveryFailure,
+    computeAnalyticsSummary,
+    computeSmtpUsage,
     consentFromValue,
     eligibleRecipients,
     filterRecipients,
     isCampaignEligible,
+    mapDynamicCampaignData,
     mapRowsToContacts,
+    nextSenderName,
+    normalizeDeliveryMode,
     parseContactsCsv,
+    parseSenderNamesText,
+    resolveProfileSenderNames,
+    resolveSenderNameForSend,
     sendSequentially,
-    suggestImportMapping
+    suggestImportMapping,
+    validateAttachments
 };

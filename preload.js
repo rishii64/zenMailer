@@ -14,7 +14,10 @@ contextBridge.exposeInMainWorld('zenMailer', {
     commitImport: (payload) => ipcRenderer.invoke('contacts:commit-import', payload),
     saveCampaign: (campaign) => ipcRenderer.invoke('campaigns:save', campaign),
     pickAttachments: () => ipcRenderer.invoke('campaigns:pick-attachments'),
+    readAttachmentPreview: (payload) => ipcRenderer.invoke('campaigns:read-attachment-preview', payload),
     pickTemplateFile: () => ipcRenderer.invoke('campaigns:pick-template-file'),
+    pickDynamicSource: () => ipcRenderer.invoke('campaigns:pick-dynamic-source'),
+    mapDynamicRows: (payload) => ipcRenderer.invoke('campaigns:map-dynamic-rows', payload),
     pickImageFile: () => ipcRenderer.invoke('campaigns:pick-image'),
     exportCampaignFile: (payload) => ipcRenderer.invoke('campaigns:export-file', payload),
     startCampaign: (id) => ipcRenderer.invoke('campaigns:start', id),
@@ -22,11 +25,25 @@ contextBridge.exposeInMainWorld('zenMailer', {
     restartCampaign: (id) => ipcRenderer.invoke('campaigns:restart', id),
     updateCampaignSettings: (payload) => ipcRenderer.invoke('campaigns:update-settings', payload),
     deleteCampaign: (id) => ipcRenderer.invoke('campaigns:delete', id),
+    getSettings: () => ipcRenderer.invoke('settings:get'),
     saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
+    pickSenderNames: () => ipcRenderer.invoke('settings:pick-sender-names'),
     testSmtp: (settings) => ipcRenderer.invoke('settings:test-smtp', settings),
+    getAnalyticsSummary: (filters) => ipcRenderer.invoke('analytics:get-summary', filters),
+    exportAnalyticsReport: (payload) => ipcRenderer.invoke('analytics:export-report', payload),
     onCampaignUpdate: (callback) => {
         const listener = (_event, data) => callback(data);
         ipcRenderer.on('campaign:update', listener);
         return () => ipcRenderer.removeListener('campaign:update', listener);
+    },
+    onAnalyticsUpdate: (callback) => {
+        const listener = () => callback();
+        ipcRenderer.on('analytics:update', listener);
+        return () => ipcRenderer.removeListener('analytics:update', listener);
+    },
+    onSettingsUpdate: (callback) => {
+        const listener = (_event, data) => callback(data);
+        ipcRenderer.on('settings:update', listener);
+        return () => ipcRenderer.removeListener('settings:update', listener);
     }
 });

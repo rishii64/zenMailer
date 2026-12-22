@@ -72,6 +72,18 @@
             <span class="toolbar-spacer"></span>
 
             <div class="toolbar-right">
+                <button id="dashboard-btn" class="tool-button dashboard-tool" type="button" data-action="dashboard">
+                    <span class="tool-symbol" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"
+                            stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M3 3v18h18" />
+                            <path d="M18 17V9" />
+                            <path d="M13 17V5" />
+                            <path d="M8 17v-3" />
+                        </svg>
+                    </span>
+                    <span>Analytics</span>
+                </button>
                 <button class="tool-button settings-tool" type="button" data-action="settings">
                     <span class="tool-symbol" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"
@@ -603,6 +615,25 @@
                                 <span>Send to category</span>
                                 <select id="campaign-category" class="um-input"></select>
                             </label>
+                            <label class="compose-popover-field">
+                                <span>SMTP account</span>
+                                <select id="campaign-sender-profile" class="um-input"></select>
+                            </label>
+                            <label class="compose-popover-field">
+                                <span>Custom sender name (optional)</span>
+                                <input id="campaign-sender-name" class="um-input" type="text"
+                                    placeholder="Leave blank to rotate SMTP names">
+                            </label>
+                            <label class="compose-popover-field">
+                                <span>From email override (optional)</span>
+                                <input id="campaign-sender-email" class="um-input" type="email"
+                                    placeholder="Default: active SMTP email">
+                            </label>
+                            <label class="compose-popover-field">
+                                <span>Reply-To (optional)</span>
+                                <input id="campaign-reply-to" class="um-input" type="email"
+                                    placeholder="replies@domain.com">
+                            </label>
                             <p id="campaign-eligible-count" class="compose-eligible-note">Only contacts with explicit
                                 consent will be included.</p>
                         </div>
@@ -623,7 +654,18 @@
                                 File...</button>
                         </div>
                     </div>
+
+                    <span class="compose-menu-spacer"></span>
+                    <button id="compose-dynamic-btn" class="compact-action" type="button"
+                        title="Configure dynamic subject, body & CSV/Excel field mapping">Dynamic Data</button>
+                    <button id="compose-preview-btn" class="compact-action compact-action-emerald" type="button"
+                        title="Preview personalized email per recipient before sending">Preview</button>
                 </nav>
+            </div>
+
+            <div id="compose-dynamic-banner" class="compose-dynamic-banner" hidden>
+                <span id="compose-dynamic-summary">Dynamic personalization active</span>
+                <button id="compose-dynamic-edit-btn" class="compact-action" type="button">Edit mapping</button>
             </div>
 
             <div class="compose-header-fields">
@@ -675,6 +717,12 @@
                     <select id="compose-tag-select" class="compose-tb-select compose-tag-select"
                         aria-label="Insert personalization tag" title="Insert tag">
                         <option value="">Tags</option>
+                        <option value="{{name}}">{{name}}</option>
+                        <option value="{{email}}">{{email}}</option>
+                        <option value="{{firstName}}">{{firstName}}</option>
+                        <option value="{{lastName}}">{{lastName}}</option>
+                        <option value="{{company}}">{{company}}</option>
+                        <option value="{{city}}">{{city}}</option>
                         <option value="{Email}">{Email}</option>
                         <option value="{FirstName}">{FirstName}</option>
                         <option value="{LastName}">{LastName}</option>
@@ -866,6 +914,8 @@
                             <select id="setting-delivery-mode" class="um-input">
                                 <option value="serial-all">Serial (All senders per contact)</option>
                                 <option value="rotate">Rotate (Switch every N emails)</option>
+                                <option value="sender-names-rotate">All Sender Names per Contact (Rotate SMTPs)</option>
+                                <option value="sender-names-serial">All Sender Names × All SMTPs (Serial)</option>
                             </select>
                         </label>
                         <label class="settings-kv-row">
@@ -881,20 +931,27 @@
                             <input id="setting-retry-count" class="um-input" type="number" min="0" max="10" value="0">
                         </label>
                         <label class="settings-kv-row">
-                            <span>Sending Limit / min</span>
-                            <input id="setting-limit-min" class="um-input" type="number" min="0" value="60">
-                        </label>
-                        <label class="settings-kv-row">
-                            <span>Sending Limit / hour</span>
-                            <input id="setting-limit-hour" class="um-input" type="number" min="0" value="3600">
-                        </label>
-                        <label class="settings-kv-row">
                             <span>Auto Disable SMTP</span>
                             <input id="setting-auto-disable" class="um-input" type="number" min="0" value="0">
                         </label>
                     </div>
                     <p class="settings-hint">Auto disable an SMTP if errors occur n times continuously. Fill 0 to
                         disable.</p>
+
+                    <div class="global-sender-names-panel">
+                        <div class="smtp-names-head">
+                            <div>
+                                <p class="panel-kicker">GLOBAL SENDER NAMES</p>
+                                <span class="smtp-mode-caption">Shared rotation pool fetched by every active SMTP account when sending</span>
+                            </div>
+                            <button id="setting-upload-sender-names-btn" class="compact-action" type="button">Upload List (.txt/.csv)</button>
+                        </div>
+                        <textarea id="setting-sender-names" class="global-sender-textarea" rows="3" placeholder="One per line or comma-separated, e.g.&#10;Alex from Sales&#10;Support Team&#10;Customer Success"></textarea>
+                        <label class="import-option-check smtp-rotate-names-check">
+                            <input id="setting-rotate-sender-names" type="checkbox" checked>
+                            <span>Rotate sender names automatically across all SMTP accounts while sending</span>
+                        </label>
+                    </div>
 
                     <div class="smtp-profiles-panel">
                         <div class="smtp-profiles-head">
@@ -974,7 +1031,16 @@
                                     <input id="setting-password" type="password" autocomplete="new-password"
                                         placeholder="App password or SMTP secret">
                                 </label>
+                                <label class="field">
+                                    Hourly limit (0 = unlimited)
+                                    <input id="setting-smtp-hourly-limit" type="number" min="0" value="0">
+                                </label>
+                                <label class="field">
+                                    Daily limit (0 = unlimited)
+                                    <input id="setting-smtp-daily-limit" type="number" min="0" value="0">
+                                </label>
                             </div>
+                            <div id="setting-smtp-usage-banner" class="smtp-usage-banner">Usage: 0/∞ hourly · 0/∞ daily</div>
                         </div>
                     </div>
                 </section>
@@ -999,6 +1065,15 @@
                             <input id="setting-auto-skip-sent" type="checkbox">
                             <span>Skip recipients already marked sent when resuming a stopped campaign</span>
                         </label>
+                        <label class="field-wide check-pill">
+                            <input id="setting-tracking-enabled" type="checkbox" checked>
+                            <span>Embed open-tracking pixel (1×1 GIF) in HTML emails</span>
+                        </label>
+                        <label class="field field-wide">
+                            Public tracking base URL (optional — leave blank for built-in local tracker)
+                            <input id="setting-tracking-base-url" type="url" placeholder="e.g. https://track.yourdomain.com">
+                        </label>
+                        <p id="setting-tracking-server-note" class="settings-hint field-wide">Built-in tracking server active.</p>
                     </div>
                 </section>
 
@@ -1166,6 +1241,8 @@
                         id="report-total">0</strong></div>
                 <div class="report-metric-card"><span class="report-metric-label">Sent</span><strong id="report-sent"
                         class="consent-yes">0</strong></div>
+                <div class="report-metric-card"><span class="report-metric-label">Opened</span><strong
+                        id="report-opened">0</strong></div>
                 <div class="report-metric-card"><span class="report-metric-label">Failed</span><strong
                         id="report-failed" class="consent-no">0</strong></div>
                 <div class="report-metric-card"><span class="report-metric-label">Progress</span><strong
@@ -1178,7 +1255,12 @@
                 <div class="report-filter-tabs" role="tablist" aria-label="Filter report results">
                     <button class="report-filter-btn active" type="button" data-report-filter="all">All</button>
                     <button class="report-filter-btn" type="button" data-report-filter="sent">Sent</button>
+                    <button class="report-filter-btn" type="button" data-report-filter="opened">Opened</button>
                     <button class="report-filter-btn" type="button" data-report-filter="failed">Failed</button>
+                </div>
+                <div class="report-export-btns">
+                    <button id="report-export-csv-btn" class="compact-action" type="button">Export CSV</button>
+                    <button id="report-export-xlsx-btn" class="compact-action compact-action-emerald" type="button">Export Excel</button>
                 </div>
             </div>
 
@@ -1283,6 +1365,294 @@
                 <button class="button-primary" type="submit">Apply filters</button>
             </div>
         </form>
+    </dialog>
+
+    <dialog id="dynamic-campaign-dialog" class="app-dialog dynamic-dialog">
+        <form id="dynamic-campaign-form" method="dialog">
+            <div class="dialog-header">
+                <div>
+                    <p class="dialog-eyebrow">DYNAMIC CONTENT &amp; PERSONALIZATION</p>
+                    <h2>Import &amp; Map Campaign Data</h2>
+                </div>
+                <button class="dialog-close" type="button" data-close="dynamic-campaign-dialog" aria-label="Close">×</button>
+            </div>
+
+            <div class="dyn-top-bar">
+                <button id="dyn-import-btn" class="button-outline" type="button">Upload CSV / Excel / DOCX / HTML / TXT</button>
+                <span id="dyn-source-file" class="dyn-source-label">No dynamic dataset loaded</span>
+                <label id="dyn-sheet-wrap" class="dyn-inline-field" hidden>
+                    <span>Sheet</span>
+                    <select id="dyn-sheet-select" class="um-input"></select>
+                </label>
+            </div>
+
+            <div class="form-grid dyn-mode-grid">
+                <label class="field">
+                    Subject source
+                    <select id="dyn-subject-mode">
+                        <option value="static">Static subject (use Compose Subject field)</option>
+                        <option value="dynamic">Dynamic subject (use mapped Subject column)</option>
+                    </select>
+                </label>
+                <label class="field">
+                    Email body source
+                    <select id="dyn-body-mode">
+                        <option value="static">Static content (use Compose Editor)</option>
+                        <option value="dynamic">Dynamic content (use mapped Body column)</option>
+                    </select>
+                </label>
+                <label class="import-option-check">
+                    <input id="dyn-has-header" type="checkbox" checked>
+                    <span>First row is header</span>
+                </label>
+                <label class="import-option-check">
+                    <input id="dyn-split-comma-names" type="checkbox" checked>
+                    <span>Split comma-separated recipient names</span>
+                </label>
+                <label class="import-option-check field-wide">
+                    <input id="dyn-use-imported-recipients" type="checkbox" checked>
+                    <span>Send to Email column in uploaded data when present (otherwise merge with Address book contacts)</span>
+                </label>
+            </div>
+
+            <div class="dyn-mapping-section">
+                <p class="panel-kicker">COLUMN MAPPING &amp; PLACEHOLDERS (USE {{COLUMN_NAME}} IN SUBJECT OR BODY)</p>
+                <div id="dyn-mapping-grid" class="dyn-mapping-grid"></div>
+                <div id="dyn-placeholder-chips" class="dyn-placeholder-chips"></div>
+            </div>
+
+            <div class="dyn-preview-wrap">
+                <table class="data-table">
+                    <thead id="dyn-preview-head"></thead>
+                    <tbody id="dyn-preview-body"></tbody>
+                </table>
+            </div>
+
+            <div class="dialog-actions settings-actions">
+                <button id="dyn-clear-btn" class="button-secondary" type="button">Reset to Static</button>
+                <button class="button-secondary" type="button" data-close="dynamic-campaign-dialog">Cancel</button>
+                <button id="dyn-apply-btn" class="button-primary" type="submit">Apply Dynamic Config</button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="compose-preview-dialog" class="app-dialog preview-dialog">
+        <div class="dialog-header">
+            <div>
+                <p class="dialog-eyebrow">PERSONALIZED EMAIL PREVIEW</p>
+                <h2>Pre-Send Preview</h2>
+            </div>
+            <button class="dialog-close" type="button" data-close="compose-preview-dialog" aria-label="Close">×</button>
+        </div>
+
+        <div class="preview-stepper">
+            <button id="preview-prev-btn" class="compact-action" type="button">‹ Previous</button>
+            <span id="preview-counter" class="preview-counter">Sample recipient 1 of 1</span>
+            <button id="preview-next-btn" class="compact-action" type="button">Next ›</button>
+        </div>
+
+        <div class="preview-meta-box">
+            <div><strong>From:</strong> <span id="preview-from">—</span></div>
+            <div><strong>To:</strong> <span id="preview-to">—</span></div>
+            <div><strong>Subject:</strong> <span id="preview-subject">—</span></div>
+            <div><strong>Attachments:</strong> <span id="preview-attachments">None</span></div>
+        </div>
+
+        <div class="preview-body-wrap">
+            <iframe id="preview-html-frame" class="preview-iframe" sandbox="" title="Personalized email preview"></iframe>
+            <pre id="preview-text-body" class="preview-text-pre" hidden></pre>
+        </div>
+
+        <div class="dialog-actions">
+            <button class="button-primary" type="button" data-close="compose-preview-dialog">Close</button>
+        </div>
+    </dialog>
+
+    <dialog id="attachment-preview-dialog" class="app-dialog preview-dialog">
+        <div class="dialog-header">
+            <div>
+                <p class="dialog-eyebrow">ATTACHMENT PREVIEW</p>
+                <h2 id="att-preview-title">Attachment</h2>
+            </div>
+            <button class="dialog-close" type="button" data-close="attachment-preview-dialog" aria-label="Close">×</button>
+        </div>
+        <p id="att-preview-meta" class="modal-subtitle"></p>
+        <div class="att-preview-stage">
+            <img id="att-preview-image" alt="Attachment preview" hidden>
+            <iframe id="att-preview-pdf" class="preview-iframe" title="PDF attachment preview" hidden></iframe>
+            <pre id="att-preview-text" class="preview-text-pre" hidden></pre>
+            <div id="att-preview-empty" class="empty-inline" hidden>Preview is not rendered for this binary format. File is attached and validated for sending.</div>
+        </div>
+        <div class="dialog-actions">
+            <button class="button-primary" type="button" data-close="attachment-preview-dialog">Close</button>
+        </div>
+    </dialog>
+
+    <dialog id="dashboard-dialog" class="app-dialog dashboard-dialog">
+        <div class="dialog-header settings-dialog-header">
+            <div class="settings-header-title">
+                <span class="settings-header-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 3v18h18" />
+                        <path d="M18 17V9" />
+                        <path d="M13 17V5" />
+                        <path d="M8 17v-3" />
+                    </svg>
+                </span>
+                <div>
+                    <h2>Email Tracking &amp; Reporting Dashboard</h2>
+                    <p class="settings-header-sub">Real-time delivery vs open tracking, SMTP quotas &amp; exportable logs</p>
+                </div>
+            </div>
+            <button class="dialog-close settings-close-btn" type="button" data-close="dashboard-dialog" aria-label="Close">×</button>
+        </div>
+
+        <div class="dash-filter-bar">
+            <label class="dash-filter-item">
+                <span>From</span>
+                <input id="dash-date-from" class="um-input" type="date">
+            </label>
+            <label class="dash-filter-item">
+                <span>To</span>
+                <input id="dash-date-to" class="um-input" type="date">
+            </label>
+            <label class="dash-filter-item">
+                <span>Campaign</span>
+                <select id="dash-campaign-filter" class="um-input"></select>
+            </label>
+            <label class="dash-filter-item">
+                <span>SMTP</span>
+                <select id="dash-smtp-filter" class="um-input"></select>
+            </label>
+            <label class="dash-filter-item">
+                <span>Status</span>
+                <select id="dash-status-filter" class="um-input">
+                    <option value="all">All events</option>
+                    <option value="delivered">Delivered</option>
+                    <option value="opened">Opened / Read</option>
+                    <option value="unopened">Delivered (Unread)</option>
+                    <option value="failed">Failed (All)</option>
+                    <option value="bounced">Bounced</option>
+                    <option value="rejected">Rejected</option>
+                </select>
+            </label>
+            <div class="dash-filter-actions">
+                <button id="dash-refresh-btn" class="compact-action" type="button">Refresh</button>
+                <button id="dash-export-csv-btn" class="compact-action" type="button">Export CSV</button>
+                <button id="dash-export-xlsx-btn" class="compact-action compact-action-emerald" type="button">Export Excel</button>
+            </div>
+        </div>
+
+        <div class="dash-kpi-grid">
+            <div class="dash-kpi-card">
+                <span>Total Sent Attempts</span>
+                <strong id="dash-kpi-sent">0</strong>
+            </div>
+            <div class="dash-kpi-card dash-kpi-emerald">
+                <span>Successfully Delivered</span>
+                <strong id="dash-kpi-delivered">0</strong>
+            </div>
+            <div class="dash-kpi-card dash-kpi-indigo">
+                <span>Read / Opened</span>
+                <strong id="dash-kpi-opened">0</strong>
+                <small id="dash-kpi-open-rate">0% open rate</small>
+            </div>
+            <div class="dash-kpi-card">
+                <span>Unread / Unopened</span>
+                <strong id="dash-kpi-unopened">0</strong>
+            </div>
+            <div class="dash-kpi-card dash-kpi-amber">
+                <span>Active / In-Progress</span>
+                <strong id="dash-kpi-inprogress">0</strong>
+            </div>
+            <div class="dash-kpi-card dash-kpi-danger">
+                <span>Failed / Bounced / Rejected</span>
+                <strong id="dash-kpi-failed">0</strong>
+                <small id="dash-kpi-bounce-breakdown">0 bounced · 0 rejected</small>
+            </div>
+        </div>
+
+        <div class="um-tabs dash-tabs" role="tablist" aria-label="Dashboard sections">
+            <button class="um-tab active" type="button" role="tab" data-dash-tab="overview">Overview &amp; Charts</button>
+            <button class="um-tab" type="button" role="tab" data-dash-tab="campaigns">Campaign-wise Report</button>
+            <button class="um-tab" type="button" role="tab" data-dash-tab="smtp">SMTP-wise Report</button>
+            <button class="um-tab" type="button" role="tab" data-dash-tab="logs">Activity Logs</button>
+        </div>
+
+        <div class="dash-body">
+            <section id="dash-panel-overview" class="dash-panel">
+                <div class="dash-charts-grid">
+                    <div class="dash-chart-card">
+                        <h3>Delivery vs Open Breakdown</h3>
+                        <div id="dash-breakdown-chart" class="dash-chart-box"></div>
+                    </div>
+                    <div class="dash-chart-card">
+                        <h3>Daily Send &amp; Open Trend (Last 14 Days)</h3>
+                        <div id="dash-daily-chart" class="dash-chart-box"></div>
+                    </div>
+                </div>
+            </section>
+
+            <section id="dash-panel-campaigns" class="dash-panel" hidden>
+                <div class="dash-table-wrap">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>Campaign</th>
+                                <th>Status</th>
+                                <th>Delivered</th>
+                                <th>Opened</th>
+                                <th>Unread</th>
+                                <th>Open Rate</th>
+                                <th>Failed / Bounced</th>
+                                <th>In Progress</th>
+                            </tr>
+                        </thead>
+                        <tbody id="dash-campaigns-body"></tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section id="dash-panel-smtp" class="dash-panel" hidden>
+                <div class="dash-table-wrap">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>SMTP Account</th>
+                                <th>Email</th>
+                                <th>Status</th>
+                                <th>Hourly Usage</th>
+                                <th>Daily Usage</th>
+                                <th>Delivered</th>
+                                <th>Opened</th>
+                                <th>Failed / Bounced</th>
+                            </tr>
+                        </thead>
+                        <tbody id="dash-smtp-body"></tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section id="dash-panel-logs" class="dash-panel" hidden>
+                <div class="dash-table-wrap">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Campaign</th>
+                                <th>Sender Name &amp; SMTP</th>
+                                <th>Recipient</th>
+                                <th>Delivery</th>
+                                <th>Open Tracking</th>
+                                <th>Details</th>
+                            </tr>
+                        </thead>
+                        <tbody id="dash-logs-body"></tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
     </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
