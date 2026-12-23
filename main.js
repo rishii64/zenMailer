@@ -6,6 +6,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const {
     applyPersonalizationTags,
+    buildCampaignBatchQueue,
     buildCsvReport,
     buildDeliveryQueue,
     classifyAttachmentType,
@@ -17,6 +18,7 @@ const {
     mapDynamicCampaignData,
     mapRowsToContacts,
     nextSenderName,
+    normalizeCampaignSendingMode,
     normalizeDeliveryMode,
     parseContactsCsv,
     parseSenderNamesText,
@@ -264,11 +266,13 @@ function ensureNormalizedSettings(raw = {}) {
     return {
         autoConfig,
         deliveryMode: normalizeDeliveryMode(raw.deliveryMode),
+        campaignSendingMode: normalizeCampaignSendingMode(raw.campaignSendingMode),
         activeProfileId,
         connections: activeCount,
         waitBeforeSending: Math.max(0, Math.floor(Number(raw.waitBeforeSending) || 0)),
         retryOnError: Math.max(0, Math.min(10, Math.floor(Number(raw.retryOnError) || 0))),
         rotatePerSmtp: Math.max(1, Math.floor(Number(raw.rotatePerSmtp ?? 1) || 1)),
+        rotatePerCampaign: Math.max(1, Math.floor(Number(raw.rotatePerCampaign ?? 1) || 1)),
         autoDisableSmtp: Math.max(0, Math.floor(Number(raw.autoDisableSmtp) || 0)),
         senderNames,
         rotateSenderNames: raw.rotateSenderNames !== false,
@@ -435,7 +439,7 @@ async function resolveSendingTransporters(settings, senderConfig = null) {
         });
     }
 
-    if (resolved.length === 0 && !useSpecificProfile) {
+    if (resolved.length === 0 && matching.length === 0 && !useSpecificProfile) {
         const fallbackPassword = await decryptPassword(normalized.passwordEncrypted);
         if (normalized.host && (normalized.username || normalized.email) && normalized.email && fallbackPassword) {
             resolved.push({
@@ -588,61 +592,97 @@ function escapeHtmlBasic(value) {
     })[ch]);
 }
 
-async function runCampaign(campaign) {
+async function runCampaignBatch(campaigns) {
     const settings = ensureNormalizedSettings(store.settings);
-    let transporterEntries = [];
-    const outcomes = [];
-    const auto = { ...settings.defaultAutoSettings, ...(campaign.autoSettings || {}) };
-    const delayMs = Math.max(0, Math.min(60000, Number(auto.delayMs ?? 1000) || 0));
-    const maxFailures = Math.max(0, Number(auto.stopAfterConsecutiveFailures) || 0);
+    const transporterPool = new Map();
+    const campaignStates = new Map();
     const retryLimit = Math.max(0, Number(settings.retryOnError) || 0);
     const autoDisableThreshold = Math.max(0, Number(settings.autoDisableSmtp) || 0);
     const trackingBaseUrl = settings.trackingEnabled !== false ? effectiveTrackingBaseUrl(settings) : '';
-    let consecutiveCampaignFailures = 0;
+    const batchDelayMs = Math.max(
+        0,
+        Math.min(60000, Number((campaigns[0]?.autoSettings?.delayMs ?? settings.defaultAutoSettings.delayMs ?? 1000)) || 0)
+    );
+
+    const resolvePooledTransporters = async (senderConfig) => {
+        const entries = await resolveSendingTransporters(settings, senderConfig);
+        return entries.map((entry) => {
+            const key = entry.profile.id;
+            if (transporterPool.has(key)) {
+                entry.transporter.close();
+                return transporterPool.get(key);
+            }
+            transporterPool.set(key, entry);
+            return entry;
+        });
+    };
 
     try {
-        const attachmentValidation = await validateCampaignAttachmentsOnDisk(campaign.attachments || []);
-        if (!attachmentValidation.valid) {
-            throw new Error(attachmentValidation.errors[0] || 'One or more campaign attachments are invalid.');
+        const perCampaignQueues = [];
+        for (const campaign of campaigns) {
+            const attachmentValidation = await validateCampaignAttachmentsOnDisk(campaign.attachments || []);
+            if (!attachmentValidation.valid) {
+                throw new Error(attachmentValidation.errors[0] || `One or more attachments are invalid in "${campaign.subject}".`);
+            }
+            const entries = await resolvePooledTransporters(campaign.senderConfig);
+            const recipients = effectiveCampaignRecipients(campaign);
+            const auto = { ...settings.defaultAutoSettings, ...(campaign.autoSettings || {}) };
+            const previousResults = Array.isArray(campaign.results) ? [...campaign.results] : [];
+            const queue = buildDeliveryQueue(recipients, entries, {
+                mode: settings.deliveryMode,
+                rotatePerSmtp: settings.rotatePerSmtp,
+                senderNames: settings.senderNames,
+                rotateSenderNames: settings.rotateSenderNames,
+                skipPreviouslySent: auto.skipPreviouslySent === true,
+                previousResults
+            });
+            if (queue.length === 0) continue;
+
+            const attachments = Array.isArray(campaign.attachments)
+                ? campaign.attachments
+                    .filter((item) => item && item.path)
+                    .map((item) => ({ filename: item.filename || path.basename(item.path), path: item.path }))
+                : [];
+            campaignStates.set(campaign.id, {
+                campaign,
+                entries,
+                attachments,
+                auto,
+                outcomes: [],
+                consecutiveFailures: 0,
+                total: queue.length
+            });
+            perCampaignQueues.push({ campaign, queue });
+
+            campaign.status = 'sending';
+            campaign.total = queue.length;
+            campaign.sent = 0;
+            campaign.failed = 0;
+            campaign.opened = 0;
+            campaign.progress = 0;
+            campaign.error = '';
+            campaign.finishedAt = '';
+            campaign.results = [];
+            campaign.startedAt = new Date().toISOString();
+            emitCampaignUpdate(campaign);
         }
 
-        transporterEntries = await resolveSendingTransporters(settings, campaign.senderConfig);
-        const recipients = effectiveCampaignRecipients(campaign);
-        const previousResults = Array.isArray(campaign.results) ? [...campaign.results] : [];
-        const deliveryQueue = buildDeliveryQueue(recipients, transporterEntries, {
-            mode: settings.deliveryMode,
-            rotatePerSmtp: settings.rotatePerSmtp,
-            senderNames: settings.senderNames,
-            rotateSenderNames: settings.rotateSenderNames,
-            skipPreviouslySent: auto.skipPreviouslySent === true,
-            previousResults
+        const batchQueue = buildCampaignBatchQueue(perCampaignQueues, {
+            mode: settings.campaignSendingMode,
+            rotatePerCampaign: settings.rotatePerCampaign
         });
-        const attachments = Array.isArray(campaign.attachments)
-            ? campaign.attachments
-                .filter((item) => item && item.path)
-                .map((item) => ({ filename: item.filename || path.basename(item.path), path: item.path }))
-            : [];
-        campaign.status = 'sending';
-        campaign.total = deliveryQueue.length;
-        campaign.sent = 0;
-        campaign.failed = 0;
-        campaign.opened = 0;
-        campaign.progress = 0;
-        campaign.error = '';
-        campaign.finishedAt = '';
-        campaign.results = [];
-        campaign.startedAt = new Date().toISOString();
         await persistStore();
-        emitCampaignUpdate(campaign);
 
-        if (settings.waitBeforeSending > 0) {
+        if (settings.waitBeforeSending > 0 && batchQueue.length > 0) {
             await sleepCancellable(settings.waitBeforeSending * 1000);
         }
 
-        await sendSequentially(deliveryQueue, {
-            delayMs,
+        await sendSequentially(batchQueue, {
+            delayMs: batchDelayMs,
             shouldStop: () => activeCampaign?.stopRequested === true,
             resolveSender: (item) => {
+                const cState = campaignStates.get(item.campaign?.id);
+                const entries = cState ? cState.entries : Array.from(transporterPool.values());
                 const logs = Array.isArray(store.deliveryLogs) ? store.deliveryLogs : [];
                 const isEligibleEntry = (entry) => {
                     if (!entry || entry.autoDisabled) return false;
@@ -655,14 +695,16 @@ async function runCampaign(campaign) {
                 };
                 if (isEligibleEntry(item.sender)) return item.sender;
                 if (settings.deliveryMode === 'rotate' || settings.deliveryMode === 'sender-names-rotate' || item.sender?.limitReached || item.sender?.autoDisabled) {
-                    const fallback = transporterEntries.find(isEligibleEntry);
+                    const fallback = entries.find(isEligibleEntry);
                     if (fallback) return fallback;
                 }
                 return item.sender;
             },
-            send: async ({ recipient, sender: current, fromName: queuedFromName }) => {
+            send: async ({ campaign, recipient, sender: current, fromName: queuedFromName }) => {
+                const cState = campaignStates.get(campaign.id);
+                const entries = cState ? cState.entries : Array.from(transporterPool.values());
                 const logs = Array.isArray(store.deliveryLogs) ? store.deliveryLogs : [];
-                const anyUsable = transporterEntries.some((entry) =>
+                const anyUsable = entries.some((entry) =>
                     !entry.autoDisabled && !computeSmtpUsage({ ...entry.profile, hasPassword: true }, logs).limitReached
                 );
                 if (!anyUsable) {
@@ -708,7 +750,7 @@ async function runCampaign(campaign) {
                     to: recipient.email,
                     subject,
                     text,
-                    attachments
+                    attachments: cState ? cState.attachments : []
                 };
 
                 if (usesDynamicBody) {
@@ -746,7 +788,11 @@ async function runCampaign(campaign) {
                 }
                 throw lastError;
             },
-            onResult: async (result, completed, total) => {
+            onResult: async (result, completed) => {
+                const itemCampaign = batchQueue[completed - 1]?.campaign;
+                if (!itemCampaign) return;
+                const cState = campaignStates.get(itemCampaign.id);
+                if (!cState) return;
                 const nowIso = new Date().toISOString();
                 const enrichedResult = {
                     ...result,
@@ -755,14 +801,14 @@ async function runCampaign(campaign) {
                     openedAt: '',
                     openedCount: 0
                 };
-                outcomes.push(enrichedResult);
+                cState.outcomes.push(enrichedResult);
                 if (!Array.isArray(store.deliveryLogs)) store.deliveryLogs = [];
                 store.deliveryLogs.push({
                     id: enrichedResult.trackingId || crypto.randomUUID(),
                     trackingId: enrichedResult.trackingId || '',
                     timestamp: nowIso,
-                    campaignId: campaign.id,
-                    campaignSubject: campaign.subject || campaign.name || 'Untitled',
+                    campaignId: itemCampaign.id,
+                    campaignSubject: itemCampaign.subject || itemCampaign.name || 'Untitled',
                     profileId: enrichedResult.profileId || '',
                     fromEmail: enrichedResult.from || '',
                     fromName: enrichedResult.fromName || '',
@@ -775,32 +821,47 @@ async function runCampaign(campaign) {
                     openedCount: 0
                 });
 
-                if (enrichedResult.status === 'failed') consecutiveCampaignFailures += 1;
-                else consecutiveCampaignFailures = 0;
-                if (maxFailures > 0 && consecutiveCampaignFailures >= maxFailures && activeCampaign) {
+                if (enrichedResult.status === 'failed') cState.consecutiveFailures += 1;
+                else cState.consecutiveFailures = 0;
+                const maxFailures = Math.max(0, Number(cState.auto.stopAfterConsecutiveFailures) || 0);
+                if (maxFailures > 0 && cState.consecutiveFailures >= maxFailures && activeCampaign) {
                     activeCampaign.stopRequested = true;
-                    campaign.error = `Auto-stopped after ${consecutiveCampaignFailures} consecutive failures.`;
+                    itemCampaign.error = `Auto-stopped after ${cState.consecutiveFailures} consecutive failures.`;
                 }
-                campaign.results = outcomes;
-                campaign.sent = outcomes.filter((entry) => entry.status === 'sent').length;
-                campaign.failed = outcomes.filter((entry) => entry.status === 'failed').length;
-                campaign.opened = outcomes.filter((entry) => entry.opened === true).length;
-                campaign.progress = total === 0 ? 100 : Math.round((completed / total) * 100);
-                campaign.lastResult = enrichedResult;
+                itemCampaign.results = cState.outcomes;
+                itemCampaign.sent = cState.outcomes.filter((entry) => entry.status === 'sent').length;
+                itemCampaign.failed = cState.outcomes.filter((entry) => entry.status === 'failed').length;
+                itemCampaign.opened = cState.outcomes.filter((entry) => entry.opened === true).length;
+                itemCampaign.progress = cState.total === 0 ? 100 : Math.round((cState.outcomes.length / cState.total) * 100);
+                itemCampaign.lastResult = enrichedResult;
+                if (cState.outcomes.length >= cState.total && !activeCampaign?.stopRequested) {
+                    itemCampaign.status = 'finished';
+                    itemCampaign.finishedAt = nowIso;
+                }
                 await persistStore();
-                emitCampaignUpdate(campaign);
+                emitCampaignUpdate(itemCampaign);
             }
         });
-        campaign.status = activeCampaign?.stopRequested ? 'stopped' : 'finished';
     } catch (error) {
-        campaign.status = 'failed';
-        campaign.error = error.message || 'SMTP connection failed.';
+        for (const cState of campaignStates.values()) {
+            if (cState.campaign.status === 'sending') {
+                cState.campaign.status = 'failed';
+                cState.campaign.error = error.message || 'SMTP connection failed.';
+            }
+        }
     } finally {
-        campaign.finishedAt = new Date().toISOString();
+        const nowIso = new Date().toISOString();
+        for (const cState of campaignStates.values()) {
+            const c = cState.campaign;
+            if (c.status === 'sending') {
+                c.status = activeCampaign?.stopRequested ? 'stopped' : 'finished';
+            }
+            c.finishedAt = nowIso;
+            emitCampaignUpdate(c);
+        }
         activeCampaign = null;
         await persistStore();
-        emitCampaignUpdate(campaign);
-        for (const entry of transporterEntries) {
+        for (const entry of transporterPool.values()) {
             entry.transporter?.close();
         }
     }
@@ -1236,45 +1297,60 @@ function registerIpcHandlers() {
         return { cancelled: false, filePath: selection.filePath };
     });
 
-    ipcMain.handle('campaigns:start', async (_event, id) => {
+    async function startCampaignsInternal(ids = []) {
         if (activeCampaign) throw new Error('A campaign is already running. Stop it before starting another.');
-        const campaign = store.campaigns.find((entry) => entry.id === id);
-        if (!campaign) throw new Error('Select a campaign first.');
-        const hasDynamicSubject = campaign.dynamicConfig?.subjectMode === 'dynamic'
-            && Array.isArray(campaign.dynamicConfig.rows)
-            && campaign.dynamicConfig.rows.some((r) => r?.subject);
-        const hasDynamicBody = campaign.dynamicConfig?.bodyMode === 'dynamic'
-            && Array.isArray(campaign.dynamicConfig.rows)
-            && campaign.dynamicConfig.rows.some((r) => r?.body);
-        if ((!campaign.subject && !hasDynamicSubject) || (!campaign.body && !campaign.html && !hasDynamicBody)) {
-            throw new Error('The campaign needs a subject and message.');
-        }
-        const attachmentValidation = await validateCampaignAttachmentsOnDisk(campaign.attachments || []);
-        if (!attachmentValidation.valid) {
-            throw new Error(attachmentValidation.errors[0] || 'Fix invalid attachments before starting.');
-        }
-        const recipients = effectiveCampaignRecipients(campaign);
-        if (recipients.length === 0) {
-            throw new Error('No eligible contacts match this campaign and its filter settings.');
-        }
-        const previewTransporters = await resolveSendingTransporters(store.settings, campaign.senderConfig);
-        for (const entry of previewTransporters) entry.transporter.close();
+        const uniqueIds = Array.from(new Set((Array.isArray(ids) ? ids : [ids]).filter(Boolean)));
+        if (uniqueIds.length === 0) throw new Error('Select at least one campaign first.');
+
+        const selectedCampaigns = uniqueIds
+            .map((id) => store.campaigns.find((entry) => entry.id === id))
+            .filter(Boolean);
+        if (selectedCampaigns.length === 0) throw new Error('Select a campaign first.');
+
         const normalizedSettings = ensureNormalizedSettings(store.settings);
-        const auto = { ...normalizedSettings.defaultAutoSettings, ...(campaign.autoSettings || {}) };
-        if (buildDeliveryQueue(recipients, previewTransporters, {
-            mode: normalizedSettings.deliveryMode,
-            rotatePerSmtp: normalizedSettings.rotatePerSmtp,
-            senderNames: normalizedSettings.senderNames,
-            rotateSenderNames: normalizedSettings.rotateSenderNames,
-            skipPreviouslySent: auto.skipPreviouslySent === true,
-            previousResults: campaign.results
-        }).length === 0) {
-            throw new Error('All matching recipients have already received this campaign.');
+        let totalQueued = 0;
+
+        for (const campaign of selectedCampaigns) {
+            const hasDynamicSubject = campaign.dynamicConfig?.subjectMode === 'dynamic'
+                && Array.isArray(campaign.dynamicConfig.rows)
+                && campaign.dynamicConfig.rows.some((r) => r?.subject);
+            const hasDynamicBody = campaign.dynamicConfig?.bodyMode === 'dynamic'
+                && Array.isArray(campaign.dynamicConfig.rows)
+                && campaign.dynamicConfig.rows.some((r) => r?.body);
+            if ((!campaign.subject && !hasDynamicSubject) || (!campaign.body && !campaign.html && !hasDynamicBody)) {
+                throw new Error(`Campaign "${campaign.subject || 'Untitled'}" needs a subject and message.`);
+            }
+            const attachmentValidation = await validateCampaignAttachmentsOnDisk(campaign.attachments || []);
+            if (!attachmentValidation.valid) {
+                throw new Error(attachmentValidation.errors[0] || `Fix invalid attachments in "${campaign.subject}" before starting.`);
+            }
+            const recipients = effectiveCampaignRecipients(campaign);
+            if (recipients.length === 0) {
+                throw new Error(`No eligible contacts match "${campaign.subject}" and its filter settings.`);
+            }
+            const previewTransporters = await resolveSendingTransporters(store.settings, campaign.senderConfig);
+            for (const entry of previewTransporters) entry.transporter.close();
+            const auto = { ...normalizedSettings.defaultAutoSettings, ...(campaign.autoSettings || {}) };
+            totalQueued += buildDeliveryQueue(recipients, previewTransporters, {
+                mode: normalizedSettings.deliveryMode,
+                rotatePerSmtp: normalizedSettings.rotatePerSmtp,
+                senderNames: normalizedSettings.senderNames,
+                rotateSenderNames: normalizedSettings.rotateSenderNames,
+                skipPreviouslySent: auto.skipPreviouslySent === true,
+                previousResults: campaign.results
+            }).length;
         }
-        activeCampaign = { id, stopRequested: false };
-        void runCampaign(campaign);
-        return { started: true };
-    });
+
+        if (totalQueued === 0) {
+            throw new Error('All matching recipients have already received the selected campaign(s).');
+        }
+        activeCampaign = { id: selectedCampaigns[0].id, ids: selectedCampaigns.map((c) => c.id), stopRequested: false };
+        void runCampaignBatch(selectedCampaigns);
+        return { started: true, count: selectedCampaigns.length };
+    }
+
+    ipcMain.handle('campaigns:start', async (_event, id) => startCampaignsInternal([id]));
+    ipcMain.handle('campaigns:start-batch', async (_event, ids) => startCampaignsInternal(ids));
 
     ipcMain.handle('campaigns:stop', () => {
         if (!activeCampaign) return { stopped: false };
@@ -1283,7 +1359,7 @@ function registerIpcHandlers() {
     });
 
     ipcMain.handle('campaigns:restart', async (_event, id) => {
-        if (activeCampaign?.id === id) {
+        if (activeCampaign?.id === id || activeCampaign?.ids?.includes(id)) {
             throw new Error('Stop the running campaign before restarting it.');
         }
         const index = store.campaigns.findIndex((entry) => entry.id === id);
@@ -1315,7 +1391,7 @@ function registerIpcHandlers() {
         const index = store.campaigns.findIndex((entry) => entry.id === payload.id);
         if (index < 0) throw new Error('Campaign not found.');
         const existing = store.campaigns[index];
-        if (existing.status === 'sending' || activeCampaign?.id === payload.id) {
+        if (existing.status === 'sending' || activeCampaign?.id === payload.id || activeCampaign?.ids?.includes(payload.id)) {
             throw new Error('Stop the running campaign before changing its settings.');
         }
         const next = { ...existing, updatedAt: new Date().toISOString() };
@@ -1344,7 +1420,7 @@ function registerIpcHandlers() {
     });
 
     ipcMain.handle('campaigns:delete', async (_event, id) => {
-        if (activeCampaign?.id === id) {
+        if (activeCampaign?.id === id || activeCampaign?.ids?.includes(id)) {
             throw new Error('Stop the running campaign before deleting it.');
         }
         const target = store.campaigns.find((entry) => entry.id === id);
@@ -1402,11 +1478,13 @@ function registerIpcHandlers() {
             ...current,
             autoConfig: ['free', 'custom', 'all'].includes(input.autoConfig) ? input.autoConfig : 'free',
             deliveryMode: normalizeDeliveryMode(input.deliveryMode),
+            campaignSendingMode: normalizeCampaignSendingMode(input.campaignSendingMode),
             activeProfileId: String(input.activeProfileId || current.activeProfileId),
             connections: Math.max(1, Math.min(20, Number(input.connections) || current.connections || 3)),
             waitBeforeSending: Math.max(0, Math.floor(Number(input.waitBeforeSending) || 0)),
             retryOnError: Math.max(0, Math.min(10, Math.floor(Number(input.retryOnError) || 0))),
             rotatePerSmtp: Math.max(1, Math.floor(Number(input.rotatePerSmtp ?? 1) || 1)),
+            rotatePerCampaign: Math.max(1, Math.floor(Number(input.rotatePerCampaign ?? 1) || 1)),
             autoDisableSmtp: Math.max(0, Math.floor(Number(input.autoDisableSmtp) || 0)),
             senderNames: Array.isArray(input.senderNames)
                 ? parseSenderNamesText(input.senderNames.join('\n'))

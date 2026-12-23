@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
     applyPersonalizationTags,
+    buildCampaignBatchQueue,
     buildCsvReport,
     buildDeliveryQueue,
     buildSerialDeliveryQueue,
@@ -431,11 +432,65 @@ test('computeAnalyticsSummary separates delivered, opened, unopened, bounced, an
 test('buildXlsxBuffer produces a valid multi-sheet Excel workbook readable by parseExcelBuffer', () => {
     const xlsx = buildXlsxBuffer([
         { name: 'Summary', rows: [['Metric', 'Count'], ['Delivered', 42]] },
-        { name: 'Logs', rows: [['Email', 'Opened'], ['user@example.com', 'Yes']] }
+        { name: 'Logs', rows: [['Email', 'Opened'], ['very.long.recipient.address@example.com', 'Yes']] }
     ]);
     const parsed = parseExcelBuffer(xlsx);
     assert.equal(parsed.length, 2);
     assert.equal(parsed[0].name, 'Summary');
     assert.deepEqual(parsed[0].rows[1], ['Delivered', '42']);
-    assert.deepEqual(parsed[1].rows[1], ['user@example.com', 'Yes']);
+    assert.deepEqual(parsed[1].rows[1], ['very.long.recipient.address@example.com', 'Yes']);
+
+    // Verify bold header style and auto-fit column widths inside the XLSX archive
+    const zlib = require('zlib');
+    const entries = new Map();
+    let offset = 0;
+    while (offset + 30 <= xlsx.length && xlsx.readUInt32LE(offset) === 0x04034b50) {
+        const compSize = xlsx.readUInt32LE(offset + 18);
+        const nameLen = xlsx.readUInt16LE(offset + 26);
+        const extraLen = xlsx.readUInt16LE(offset + 28);
+        const name = xlsx.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+        const dataStart = offset + 30 + nameLen + extraLen;
+        entries.set(name, zlib.inflateRawSync(xlsx.subarray(dataStart, dataStart + compSize)).toString('utf8'));
+        offset = dataStart + compSize;
+    }
+
+    const stylesXml = entries.get('xl/styles.xml');
+    assert.ok(stylesXml && stylesXml.includes('<b/>'), 'styles.xml should define bold font');
+
+    const logsSheetXml = entries.get('xl/worksheets/sheet2.xml');
+    assert.match(logsSheetXml, /<row r="1"><c r="A1" s="1"/);
+    assert.match(logsSheetXml, /<c r="B1" s="1"/);
+    assert.doesNotMatch(logsSheetXml, /<row r="2">.*s="1"/);
+
+    const col1Match = logsSheetXml.match(/<col min="1" max="1" width="(\d+)" customWidth="1"\/>/);
+    const col2Match = logsSheetXml.match(/<col min="2" max="2" width="(\d+)" customWidth="1"\/>/);
+    assert.ok(col1Match && col2Match, 'worksheet should include auto-fitted <cols>');
+    assert.ok(Number(col1Match[1]) > Number(col2Match[1]), 'longer content column should be wider');
+});
+
+test('buildCampaignBatchQueue supports serial and rotate modes across multiple campaigns', () => {
+    const campA = { id: 'cA', subject: 'Campaign A' };
+    const campB = { id: 'cB', subject: 'Campaign B' };
+    const entries = [
+        { campaign: campA, queue: [{ recipient: { email: 'a1@x.com' } }, { recipient: { email: 'a2@x.com' } }, { recipient: { email: 'a3@x.com' } }] },
+        { campaign: campB, queue: [{ recipient: { email: 'b1@x.com' } }, { recipient: { email: 'b2@x.com' } }] }
+    ];
+
+    const serial = buildCampaignBatchQueue(entries, { mode: 'serial' });
+    assert.deepEqual(
+        serial.map((item) => `${item.campaign.id}:${item.recipient.email}`),
+        ['cA:a1@x.com', 'cA:a2@x.com', 'cA:a3@x.com', 'cB:b1@x.com', 'cB:b2@x.com']
+    );
+
+    const rotate1 = buildCampaignBatchQueue(entries, { mode: 'rotate', rotatePerCampaign: 1 });
+    assert.deepEqual(
+        rotate1.map((item) => `${item.campaign.id}:${item.recipient.email}`),
+        ['cA:a1@x.com', 'cB:b1@x.com', 'cA:a2@x.com', 'cB:b2@x.com', 'cA:a3@x.com']
+    );
+
+    const rotate2 = buildCampaignBatchQueue(entries, { mode: 'rotate', rotatePerCampaign: 2 });
+    assert.deepEqual(
+        rotate2.map((item) => `${item.campaign.id}:${item.recipient.email}`),
+        ['cA:a1@x.com', 'cA:a2@x.com', 'cB:b1@x.com', 'cB:b2@x.com', 'cA:a3@x.com']
+    );
 });

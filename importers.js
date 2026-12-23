@@ -718,20 +718,43 @@ function colIndexToLetters(index) {
     return letters;
 }
 
+function computeColumnWidths(rows) {
+    const widths = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+        if (!Array.isArray(row)) continue;
+        for (let cIdx = 0; cIdx < row.length; cIdx += 1) {
+            const raw = row[cIdx];
+            const text = raw === null || raw === undefined ? '' : String(raw);
+            const longestLine = text.split(/\r?\n/).reduce((max, line) => Math.max(max, line.length), 0);
+            if (!widths[cIdx] || longestLine > widths[cIdx]) {
+                widths[cIdx] = longestLine;
+            }
+        }
+    }
+    return widths.map((len) => Math.min(80, Math.max(10, (len || 0) + 4)));
+}
+
 function buildWorksheetXml(rows) {
-    const rowXml = (Array.isArray(rows) ? rows : []).map((row, rIdx) => {
+    const safeRows = Array.isArray(rows) ? rows : [];
+    const colWidths = computeColumnWidths(safeRows);
+    const colsXml = colWidths.length > 0
+        ? `<cols>${colWidths.map((w, idx) => `<col min="${idx + 1}" max="${idx + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>`
+        : '';
+
+    const rowXml = safeRows.map((row, rIdx) => {
+        const styleAttr = rIdx === 0 ? ' s="1"' : '';
         const cells = (Array.isArray(row) ? row : []).map((val, cIdx) => {
             const ref = `${colIndexToLetters(cIdx)}${rIdx + 1}`;
             if (typeof val === 'number' && Number.isFinite(val)) {
-                return `<c r="${ref}"><v>${val}</v></c>`;
+                return `<c r="${ref}"${styleAttr}><v>${val}</v></c>`;
             }
             const clean = String(val ?? '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
-            return `<c r="${ref}" t="inlineStr"><is><t>${escapeXml(clean)}</t></is></c>`;
+            return `<c r="${ref}"${styleAttr} t="inlineStr"><is><t>${escapeXml(clean)}</t></is></c>`;
         }).join('');
         return `<row r="${rIdx + 1}">${cells}</row>`;
     }).join('');
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
-        + `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rowXml}</sheetData></worksheet>`;
+        + `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${colsXml}<sheetData>${rowXml}</sheetData></worksheet>`;
 }
 
 function buildZipArchive(files) {
@@ -796,6 +819,29 @@ function buildZipArchive(files) {
     return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
+function buildStylesXml() {
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+        + `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`
+        + `<fonts count="2">`
+        + `<font><sz val="11"/><name val="Calibri"/></font>`
+        + `<font><b/><sz val="11"/><name val="Calibri"/></font>`
+        + `</fonts>`
+        + `<fills count="2">`
+        + `<fill><patternFill patternType="none"/></fill>`
+        + `<fill><patternFill patternType="gray125"/></fill>`
+        + `</fills>`
+        + `<borders count="1">`
+        + `<border><left/><right/><top/><bottom/><diagonal/></border>`
+        + `</borders>`
+        + `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>`
+        + `<cellXfs count="2">`
+        + `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>`
+        + `<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>`
+        + `</cellXfs>`
+        + `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>`
+        + `</styleSheet>`;
+}
+
 function buildXlsxBuffer(sheets = []) {
     const safeSheets = (Array.isArray(sheets) && sheets.length > 0 ? sheets : [{ name: 'Report', rows: [] }])
         .map((s, idx) => ({
@@ -811,6 +857,7 @@ function buildXlsxBuffer(sheets = []) {
                 + `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>`
                 + `<Default Extension="xml" ContentType="application/xml"/>`
                 + `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>`
+                + `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>`
                 + safeSheets.map((_s, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')
                 + `</Types>`
         },
@@ -834,7 +881,12 @@ function buildXlsxBuffer(sheets = []) {
             data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
                 + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
                 + safeSheets.map((_s, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')
+                + `<Relationship Id="rId${safeSheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`
                 + `</Relationships>`
+        },
+        {
+            name: 'xl/styles.xml',
+            data: buildStylesXml()
         },
         ...safeSheets.map((s, i) => ({
             name: `xl/worksheets/sheet${i + 1}.xml`,

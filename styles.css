@@ -1350,7 +1350,7 @@ button {
 .app-dialog {
     width: min(520px, calc(100vw - 32px));
     max-height: min(92vh, 760px);
-    padding: 0;
+    padding: 1rem;
     overflow: auto;
     border: 1px solid var(--border-strong);
     border-radius: 14px;
@@ -1377,7 +1377,7 @@ button {
     justify-content: space-between;
     align-items: flex-start;
     margin-bottom: 18px;
-    padding-bottom: 14px;
+    padding: 14px;
     border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -2150,6 +2150,20 @@ button {
 .um-input:focus {
     border-color: var(--accent);
     box-shadow: var(--focus-ring);
+}
+
+.um-input:disabled {
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+    border-color: var(--border-subtle);
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.settings-kv-row.is-disabled-row {
+    color: var(--text-muted);
+    opacity: 0.72;
+    cursor: not-allowed;
 }
 
 .um-date-box {
@@ -4093,6 +4107,14 @@ input.is-limit-hit {
 @media (max-width: 900px) {
     .dash-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .dash-charts-grid { grid-template-columns: 1fr; }
+}
+
+.campaign-select-check {
+    width: 15px;
+    height: 15px;
+    accent-color: #6366f1;
+    cursor: pointer;
+    vertical-align: middle;
 }
 
 @media (prefers-reduced-motion: reduce) {

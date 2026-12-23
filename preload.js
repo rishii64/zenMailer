@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld('zenMailer', {
     pickImageFile: () => ipcRenderer.invoke('campaigns:pick-image'),
     exportCampaignFile: (payload) => ipcRenderer.invoke('campaigns:export-file', payload),
     startCampaign: (id) => ipcRenderer.invoke('campaigns:start', id),
+    startCampaigns: (ids) => ipcRenderer.invoke('campaigns:start-batch', ids),
     stopCampaign: () => ipcRenderer.invoke('campaigns:stop'),
     restartCampaign: (id) => ipcRenderer.invoke('campaigns:restart', id),
     updateCampaignSettings: (payload) => ipcRenderer.invoke('campaigns:update-settings', payload),

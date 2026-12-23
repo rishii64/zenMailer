@@ -470,6 +470,51 @@ function buildDeliveryQueue(recipients, senders, options = {}) {
     }));
 }
 
+const VALID_CAMPAIGN_SENDING_MODES = new Set(['serial', 'rotate']);
+
+function normalizeCampaignSendingMode(mode) {
+    return VALID_CAMPAIGN_SENDING_MODES.has(mode) ? mode : 'serial';
+}
+
+function buildCampaignBatchQueue(campaignEntries, options = {}) {
+    if (!Array.isArray(campaignEntries) || campaignEntries.length === 0) return [];
+    const mode = normalizeCampaignSendingMode(options.mode);
+    const rotatePerCampaign = Math.max(1, Math.floor(Number(options.rotatePerCampaign ?? 1) || 1));
+
+    const validEntries = campaignEntries
+        .filter((entry) => entry && entry.campaign && Array.isArray(entry.queue) && entry.queue.length > 0);
+    if (validEntries.length === 0) return [];
+
+    if (mode === 'serial') {
+        const combined = [];
+        for (const entry of validEntries) {
+            for (const item of entry.queue) {
+                combined.push({ ...item, campaign: entry.campaign });
+            }
+        }
+        return combined;
+    }
+
+    const cursors = validEntries.map(() => 0);
+    const combined = [];
+    let remaining = true;
+    while (remaining) {
+        remaining = false;
+        for (let idx = 0; idx < validEntries.length; idx += 1) {
+            const entry = validEntries[idx];
+            const start = cursors[idx];
+            if (start >= entry.queue.length) continue;
+            const end = Math.min(entry.queue.length, start + rotatePerCampaign);
+            for (let pos = start; pos < end; pos += 1) {
+                combined.push({ ...entry.queue[pos], campaign: entry.campaign });
+            }
+            cursors[idx] = end;
+            if (cursors[idx] < entry.queue.length) remaining = true;
+        }
+    }
+    return combined;
+}
+
 async function sendSequentially(items, options) {
     const results = [];
 
@@ -1111,6 +1156,7 @@ module.exports = {
     MAX_ATTACHMENT_FILE_BYTES,
     MAX_TOTAL_ATTACHMENTS_BYTES,
     applyPersonalizationTags,
+    buildCampaignBatchQueue,
     buildCsvReport,
     buildDeliveryQueue,
     buildSerialDeliveryQueue,
@@ -1125,6 +1171,7 @@ module.exports = {
     mapDynamicCampaignData,
     mapRowsToContacts,
     nextSenderName,
+    normalizeCampaignSendingMode,
     normalizeDeliveryMode,
     parseContactsCsv,
     parseSenderNamesText,

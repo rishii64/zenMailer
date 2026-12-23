@@ -209,7 +209,7 @@
                             </span>
                             <h2>Campaigns <span id="campaign-count">0</span></h2>
                         </div>
-                        <div class="section-tools"><span class="tracking-note">Double-click to edit · Right-click for
+                        <div class="section-tools"><span id="campaign-batch-summary" class="eligibility-summary" hidden>0 selected</span><span class="tracking-note">Double-click to edit · Right-click for
                                 options</span><button class="compact-action" type="button" data-action="compose">+ New
                                 campaign</button></div>
                     </div>
@@ -217,7 +217,7 @@
                         <table class="data-table campaign-table">
                             <thead>
                                 <tr>
-                                    <th class="select-col"></th>
+                                    <th class="select-col"><input id="campaign-select-all" class="campaign-select-check" type="checkbox" title="Select all campaigns for batch sending" aria-label="Select all campaigns"></th>
                                     <th>Subject</th>
                                     <th>Category</th>
                                     <th>Recipients</th>
@@ -921,6 +921,17 @@
                         <label class="settings-kv-row">
                             <span>Rotate per SMTP</span>
                             <input id="setting-rotate-per-smtp" class="um-input" type="number" min="1" value="1">
+                        </label>
+                        <label class="settings-kv-row">
+                            <span>Campaign Mode</span>
+                            <select id="setting-campaign-mode" class="um-input">
+                                <option value="serial">Serial (One campaign after another)</option>
+                                <option value="rotate">Rotate (Switch campaign every N emails)</option>
+                            </select>
+                        </label>
+                        <label class="settings-kv-row">
+                            <span>Rotate per campaign</span>
+                            <input id="setting-rotate-per-campaign" class="um-input" type="number" min="1" value="1">
                         </label>
                         <label class="settings-kv-row">
                             <span>Wait before sending (sec)</span>

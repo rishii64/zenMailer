@@ -5,6 +5,7 @@ const state = {
     settings: {},
     activeCategory: 'All',
     selectedCampaignId: null,
+    checkedCampaignIds: new Set(),
     contextCampaignId: null,
     reportCampaignId: null,
     reportFilter: 'all',
@@ -281,16 +282,42 @@ function statusClass(status) {
     return `status-${String(status || 'draft').toLowerCase().replace(/[^a-z]+/g, '-')}`;
 }
 
+function syncCampaignBatchUi() {
+    const validIds = new Set(state.campaigns.map((c) => c.id));
+    for (const id of Array.from(state.checkedCampaignIds)) {
+        if (!validIds.has(id)) state.checkedCampaignIds.delete(id);
+    }
+    const checkedCount = state.checkedCampaignIds.size;
+    const totalCount = state.campaigns.length;
+    const selectAll = document.querySelector('#campaign-select-all');
+    if (selectAll) {
+        selectAll.disabled = totalCount === 0;
+        selectAll.checked = totalCount > 0 && checkedCount === totalCount;
+        selectAll.indeterminate = checkedCount > 0 && checkedCount < totalCount;
+    }
+    const batchSummary = document.querySelector('#campaign-batch-summary');
+    if (batchSummary) {
+        batchSummary.hidden = checkedCount === 0;
+        batchSummary.textContent = `${checkedCount} selected`;
+    }
+    const startLabel = document.querySelector('[data-action="start"] span:last-child');
+    if (startLabel) {
+        startLabel.textContent = checkedCount > 1 ? `Start ${checkedCount} campaigns` : 'Start now';
+    }
+}
+
 function renderCampaigns() {
     document.querySelector('#campaign-count').textContent = String(state.campaigns.length);
     elements.campaignsEmpty.classList.toggle('visible', state.campaigns.length === 0);
+    syncCampaignBatchUi();
     elements.campaignsBody.innerHTML = state.campaigns.map((campaign) => {
         const selected = campaign.id === state.selectedCampaignId;
+        const checked = state.checkedCampaignIds.has(campaign.id);
         const progress = Math.max(0, Math.min(100, Number(campaign.progress) || 0));
         const recipients = campaign.total || 0;
         const opened = campaign.opened === null || campaign.opened === undefined ? '—' : campaign.opened;
         return `<tr data-campaign-id="${escapeHtml(campaign.id)}" class="${selected ? 'selected' : ''}">
-            <td><span class="selection-dot">${selected ? '●' : '○'}</span></td>
+            <td><input class="campaign-select-check campaign-row-check" type="checkbox" data-check-campaign="${escapeHtml(campaign.id)}" ${checked ? 'checked' : ''} aria-label="Select ${escapeHtml(campaign.subject)}"></td>
             <td title="${escapeHtml(campaign.subject)}">${escapeHtml(campaign.subject)}</td>
             <td>${escapeHtml(campaign.category === 'All' ? 'All categories' : campaign.category)}</td>
             <td>${recipients}</td>
@@ -308,8 +335,6 @@ function selectCampaignRow(campaignId) {
     elements.campaignsBody.querySelectorAll('tr[data-campaign-id]').forEach((row) => {
         const selected = row.dataset.campaignId === campaignId;
         row.classList.toggle('selected', selected);
-        const dot = row.querySelector('.selection-dot');
-        if (dot) dot.textContent = selected ? '●' : '○';
     });
     updateFooter();
 }
@@ -982,11 +1007,13 @@ function defaultSmtpDraftFromSettings(settings = {}) {
     return {
         autoConfig,
         deliveryMode: validModes.includes(settings.deliveryMode) ? settings.deliveryMode : 'serial-all',
+        campaignSendingMode: settings.campaignSendingMode === 'rotate' ? 'rotate' : 'serial',
         activeProfileId: settings.activeProfileId || profiles.find((p) => autoConfig === 'all' || p.kind === autoConfig)?.id || profiles[0].id,
         connections: Number(settings.connections) || 3,
         waitBeforeSending: Number(settings.waitBeforeSending) || 0,
         retryOnError: Number(settings.retryOnError) || 0,
         rotatePerSmtp: Number(settings.rotatePerSmtp ?? 1) || 1,
+        rotatePerCampaign: Number(settings.rotatePerCampaign ?? 1) || 1,
         autoDisableSmtp: Number(settings.autoDisableSmtp) || 0,
         senderNames: Array.isArray(settings.senderNames) ? settings.senderNames : parseSenderNamesInput(settings.senderNames),
         rotateSenderNames: settings.rotateSenderNames !== false,
@@ -1272,9 +1299,19 @@ function syncRotateInputState() {
     const rotateInput = document.querySelector('#setting-rotate-per-smtp');
     const isRotate = mode === 'rotate' || mode === 'sender-names-rotate';
     rotateInput.disabled = !isRotate;
+    rotateInput.closest('.settings-kv-row')?.classList.toggle('is-disabled-row', !isRotate);
     rotateInput.title = isRotate
         ? 'Number of emails sent per SMTP before rotating to the next sender'
         : 'Switch Delivery Mode to a Rotate option to customize rotation interval';
+
+    const campaignMode = document.querySelector('#setting-campaign-mode').value;
+    const rotateCampaignInput = document.querySelector('#setting-rotate-per-campaign');
+    const isCampaignRotate = campaignMode === 'rotate';
+    rotateCampaignInput.disabled = !isCampaignRotate;
+    rotateCampaignInput.closest('.settings-kv-row')?.classList.toggle('is-disabled-row', !isCampaignRotate);
+    rotateCampaignInput.title = isCampaignRotate
+        ? 'Number of emails sent per campaign before rotating to the next campaign'
+        : 'Switch Campaign Mode to Rotate to customize campaign rotation interval';
 }
 
 function applyLiveSettingsUsageToDraft(freshSettings) {
@@ -1319,9 +1356,11 @@ function openSettings() {
     switchSettingsTab('general');
     document.querySelector('#setting-auto-config').value = draft.autoConfig;
     document.querySelector('#setting-delivery-mode').value = draft.deliveryMode;
+    document.querySelector('#setting-campaign-mode').value = draft.campaignSendingMode || 'serial';
     document.querySelector('#setting-wait-seconds').value = String(draft.waitBeforeSending);
     document.querySelector('#setting-retry-count').value = String(draft.retryOnError);
     document.querySelector('#setting-rotate-per-smtp').value = String(draft.rotatePerSmtp);
+    document.querySelector('#setting-rotate-per-campaign').value = String(draft.rotatePerCampaign ?? 1);
     syncRotateInputState();
     document.querySelector('#setting-auto-disable').value = String(draft.autoDisableSmtp);
     document.querySelector('#setting-sender-names').value = Array.isArray(draft.senderNames) ? draft.senderNames.join('\n') : '';
@@ -1363,15 +1402,18 @@ function settingsFromForm() {
     const draft = state.settingsDraft || defaultSmtpDraftFromSettings(state.settings);
     const selectedAutoConfig = document.querySelector('#setting-auto-config').value;
     const selectedDeliveryMode = document.querySelector('#setting-delivery-mode').value;
+    const selectedCampaignMode = document.querySelector('#setting-campaign-mode').value;
     const validModes = ['serial-all', 'rotate', 'sender-names-rotate', 'sender-names-serial'];
     return {
         autoConfig: ['free', 'custom', 'all'].includes(selectedAutoConfig) ? selectedAutoConfig : 'free',
         deliveryMode: validModes.includes(selectedDeliveryMode) ? selectedDeliveryMode : 'serial-all',
+        campaignSendingMode: selectedCampaignMode === 'rotate' ? 'rotate' : 'serial',
         activeProfileId: draft.activeProfileId,
         connections: activeSmtpCount(draft),
         waitBeforeSending: Number(document.querySelector('#setting-wait-seconds').value) || 0,
         retryOnError: Number(document.querySelector('#setting-retry-count').value) || 0,
         rotatePerSmtp: Number(document.querySelector('#setting-rotate-per-smtp').value) || 1,
+        rotatePerCampaign: Number(document.querySelector('#setting-rotate-per-campaign').value) || 1,
         autoDisableSmtp: Number(document.querySelector('#setting-auto-disable').value) || 0,
         senderNames: parseSenderNamesInput(document.querySelector('#setting-sender-names').value),
         rotateSenderNames: document.querySelector('#setting-rotate-sender-names').checked,
@@ -1477,7 +1519,39 @@ async function startCampaignById(campaignId) {
     }
 }
 
+async function startCampaignBatch(campaignIds) {
+    const selected = campaignIds
+        .map((id) => state.campaigns.find((entry) => entry.id === id))
+        .filter(Boolean);
+    if (selected.length === 0) {
+        openCampaign();
+        return;
+    }
+    if (selected.length === 1) {
+        await startCampaignById(selected[0].id);
+        return;
+    }
+    const mode = state.settings?.campaignSendingMode === 'rotate' ? 'rotate' : 'serial';
+    const rotatePerCampaign = Math.max(1, Number(state.settings?.rotatePerCampaign ?? 1) || 1);
+    const modeLabel = mode === 'rotate'
+        ? `rotating across campaigns every ${rotatePerCampaign} email${rotatePerCampaign === 1 ? '' : 's'}`
+        : 'serially (one campaign after another)';
+    const promptText = `Send ${selected.length} selected campaigns ${modeLabel}?\n\n• ${selected.map((c) => c.subject || 'Untitled').join('\n• ')}`;
+    if (!window.confirm(promptText)) return;
+    try {
+        await api.startCampaigns(selected.map((c) => c.id));
+        showMessage(`Started ${selected.length} campaigns (${mode === 'rotate' ? 'Rotate' : 'Serial'}).`);
+    } catch (error) {
+        displayError(error);
+        if (error.message.includes('SMTP')) openSettings();
+    }
+}
+
 async function startSelectedCampaign() {
+    if (state.checkedCampaignIds.size > 0) {
+        await startCampaignBatch(Array.from(state.checkedCampaignIds));
+        return;
+    }
     if (!state.selectedCampaignId) {
         openCampaign();
         return;
@@ -1575,6 +1649,14 @@ document.addEventListener('click', async (event) => {
     if (contactRow && !event.target.closest('button')) {
         const contact = state.contacts.find((entry) => entry.id === contactRow.dataset.contactId);
         if (contact) openContact(contact);
+    }
+
+    const checkCampaignId = event.target.closest('[data-check-campaign]')?.dataset.checkCampaign;
+    if (checkCampaignId) {
+        if (event.target.checked) state.checkedCampaignIds.add(checkCampaignId);
+        else state.checkedCampaignIds.delete(checkCampaignId);
+        syncCampaignBatchUi();
+        return;
     }
 
     const campaignRow = event.target.closest('[data-campaign-id]');
@@ -2942,11 +3024,27 @@ document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
     });
 });
 
+document.querySelector('#campaign-select-all').addEventListener('change', (event) => {
+    if (event.target.checked) {
+        state.campaigns.forEach((c) => state.checkedCampaignIds.add(c.id));
+    } else {
+        state.checkedCampaignIds.clear();
+    }
+    renderCampaigns();
+});
+
 document.querySelector('#setting-delivery-mode').addEventListener('change', () => {
     if (!state.settingsDraft) return;
     const val = document.querySelector('#setting-delivery-mode').value;
     const validModes = ['serial-all', 'rotate', 'sender-names-rotate', 'sender-names-serial'];
     state.settingsDraft.deliveryMode = validModes.includes(val) ? val : 'serial-all';
+    syncRotateInputState();
+});
+
+document.querySelector('#setting-campaign-mode').addEventListener('change', () => {
+    if (!state.settingsDraft) return;
+    const val = document.querySelector('#setting-campaign-mode').value;
+    state.settingsDraft.campaignSendingMode = val === 'rotate' ? 'rotate' : 'serial';
     syncRotateInputState();
 });
 
