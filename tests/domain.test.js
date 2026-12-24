@@ -2,21 +2,28 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
     applyPersonalizationTags,
+    assignBulkAttachmentsToCampaigns,
     buildCampaignBatchQueue,
     buildCsvReport,
     buildDeliveryQueue,
+    buildSequentialAttachments,
     buildSerialDeliveryQueue,
     classifyDeliveryFailure,
     computeAnalyticsSummary,
     computeSmtpUsage,
     eligibleRecipients,
     filterRecipients,
+    formatSequentialAttachmentName,
     mapDynamicCampaignData,
+    moveCampaignInOrder,
     nextSenderName,
+    orderSelectedCampaigns,
     parseContactsCsv,
     parseSenderNamesText,
+    reorderCampaigns,
     resolveSenderNameForSend,
     sendSequentially,
+    sortCampaignsList,
     validateAttachments
 } = require('../domain');
 const { buildXlsxBuffer, parseExcelBuffer } = require('../importers');
@@ -493,4 +500,105 @@ test('buildCampaignBatchQueue supports serial and rotate modes across multiple c
         rotate2.map((item) => `${item.campaign.id}:${item.recipient.email}`),
         ['cA:a1@x.com', 'cA:a2@x.com', 'cB:b1@x.com', 'cB:b2@x.com', 'cA:a3@x.com']
     );
+});
+
+test('campaign custom ordering, sorting, and ordered selection preserve configured sending sequence', () => {
+    const base = [
+        { id: 'c1', subject: 'Charlie', status: 'finished', total: 5, updatedAt: '2026-12-01T10:00:00Z' },
+        { id: 'c2', subject: 'Alpha', status: 'draft', total: 20, updatedAt: '2026-12-03T10:00:00Z' },
+        { id: 'c3', subject: 'Bravo', status: 'stopped', total: 10, updatedAt: '2026-12-02T10:00:00Z' }
+    ];
+
+    const reordered = reorderCampaigns(base, ['c3', 'c1', 'missing']);
+    assert.deepEqual(reordered.map((c) => c.id), ['c3', 'c1', 'c2']);
+    assert.deepEqual(reordered.map((c) => c.order), [0, 1, 2]);
+
+    const movedUp = moveCampaignInOrder(reordered, 'c2', 'up');
+    assert.deepEqual(movedUp.map((c) => c.id), ['c3', 'c2', 'c1']);
+
+    const movedTop = moveCampaignInOrder(movedUp, 'c1', 'top');
+    assert.deepEqual(movedTop.map((c) => c.id), ['c1', 'c3', 'c2']);
+
+    const movedBottom = moveCampaignInOrder(movedTop, 'c1', 'bottom');
+    assert.deepEqual(movedBottom.map((c) => c.id), ['c3', 'c2', 'c1']);
+
+    const bySubject = sortCampaignsList(base, 'subject-asc');
+    assert.deepEqual(bySubject.map((c) => c.id), ['c2', 'c3', 'c1']);
+
+    const byStatus = sortCampaignsList(base, 'status');
+    assert.deepEqual(byStatus.map((c) => c.id), ['c2', 'c3', 'c1']);
+
+    const byNewest = sortCampaignsList(base, 'newest');
+    assert.deepEqual(byNewest.map((c) => c.id), ['c2', 'c3', 'c1']);
+
+    // Checking c1 then c3 must still send in configured list order (c3 first if reordered is [c3, c1, c2])
+    const selectedForSend = orderSelectedCampaigns(reordered, ['c1', 'c3']);
+    assert.deepEqual(selectedForSend.map((c) => c.id), ['c3', 'c1']);
+});
+
+test('sequential attachment renaming renames each attachment independently while preserving extension and path', () => {
+    assert.equal(formatSequentialAttachmentName('test.pdf', 1), 'test.pdf');
+    assert.equal(formatSequentialAttachmentName('test.pdf', 2), 'test_2.pdf');
+    assert.equal(formatSequentialAttachmentName('test.pdf', 3), 'test_3.pdf');
+    assert.equal(formatSequentialAttachmentName('test.pdf', 4), 'test_4.pdf');
+    assert.equal(formatSequentialAttachmentName('my.report.xlsx', 2), 'my.report_2.xlsx');
+    assert.equal(formatSequentialAttachmentName('README', 3), 'README_3');
+
+    const bulk = [
+        { filename: 'test.pdf', path: 'C:/files/test.pdf' },
+        { filename: 'summary.xlsx', path: 'C:/files/summary.xlsx' },
+        { filename: 'photo.jpg', path: 'C:/files/photo.jpg' }
+    ];
+
+    const email1 = buildSequentialAttachments(bulk, 1, true);
+    const email2 = buildSequentialAttachments(bulk, 2, true);
+    const email4 = buildSequentialAttachments(bulk, 4, true);
+    const disabled = buildSequentialAttachments(bulk, 4, false);
+
+    assert.deepEqual(email1.map((a) => a.filename), ['test.pdf', 'summary.xlsx', 'photo.jpg']);
+    assert.deepEqual(email2.map((a) => a.filename), ['test_2.pdf', 'summary_2.xlsx', 'photo_2.jpg']);
+    assert.deepEqual(email4.map((a) => a.filename), ['test_4.pdf', 'summary_4.xlsx', 'photo_4.jpg']);
+    assert.deepEqual(email4.map((a) => a.path), ['C:/files/test.pdf', 'C:/files/summary.xlsx', 'C:/files/photo.jpg']);
+    assert.deepEqual(disabled.map((a) => a.filename), ['test.pdf', 'summary.xlsx', 'photo.jpg']);
+});
+
+test('assignBulkAttachmentsToCampaigns assigns one file per campaign in order and tracks uploaded/rejected/none statuses', () => {
+    const ordered = [
+        { id: 'c1', subject: 'First', attachments: [] },
+        { id: 'c2', subject: 'Second', attachments: [] },
+        { id: 'c3', subject: 'Third', attachments: [] },
+        { id: 'c4', subject: 'Fourth', attachments: [] }
+    ];
+    const files = [
+        { filename: 'doc1.pdf', path: 'C:/docs/doc1.pdf', size: 1024 },
+        { filename: 'bad.exe', path: 'C:/docs/bad.exe', size: 512 },
+        { filename: 'sheet3.xlsx', path: 'C:/docs/sheet3.xlsx', size: 2048 }
+    ];
+
+    const perCampaign = assignBulkAttachmentsToCampaigns(ordered, files, {
+        distributionMode: 'one-per-campaign',
+        replace: true,
+        sequentialAttachmentNames: true
+    });
+
+    assert.equal(perCampaign[0].attachmentStatus.state, 'uploaded');
+    assert.deepEqual(perCampaign[0].attachments.map((a) => a.filename), ['doc1.pdf']);
+
+    assert.equal(perCampaign[1].attachmentStatus.state, 'rejected');
+    assert.equal(perCampaign[1].attachments.length, 0);
+    assert.match(perCampaign[1].attachmentStatus.reason, /Unsupported format/i);
+
+    assert.equal(perCampaign[2].attachmentStatus.state, 'uploaded');
+    assert.deepEqual(perCampaign[2].attachments.map((a) => a.filename), ['sheet3.xlsx']);
+
+    assert.equal(perCampaign[3].attachmentStatus.state, 'none');
+    assert.equal(perCampaign[3].attachments.length, 0);
+
+    const validAll = assignBulkAttachmentsToCampaigns(ordered.slice(0, 2), [files[0], files[2]], {
+        distributionMode: 'all-to-each',
+        replace: true
+    });
+    assert.equal(validAll[0].attachmentStatus.state, 'uploaded');
+    assert.deepEqual(validAll[0].attachments.map((a) => a.filename), ['doc1.pdf', 'sheet3.xlsx']);
+    assert.deepEqual(validAll[1].attachments.map((a) => a.filename), ['doc1.pdf', 'sheet3.xlsx']);
 });

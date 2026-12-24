@@ -6,6 +6,8 @@ const state = {
     activeCategory: 'All',
     selectedCampaignId: null,
     checkedCampaignIds: new Set(),
+    campaignSortMode: 'custom',
+    draggingCampaignId: null,
     contextCampaignId: null,
     reportCampaignId: null,
     reportFilter: 'all',
@@ -304,22 +306,68 @@ function syncCampaignBatchUi() {
     if (startLabel) {
         startLabel.textContent = checkedCount > 1 ? `Start ${checkedCount} campaigns` : 'Start now';
     }
+    const bulkBtn = document.querySelector('#campaign-bulk-attach-btn');
+    if (bulkBtn) {
+        bulkBtn.disabled = totalCount === 0;
+    }
+}
+
+function campaignAttachmentPillInfo(campaign) {
+    const attachments = Array.isArray(campaign?.attachments) ? campaign.attachments : [];
+    const status = campaign?.attachmentStatus;
+    const invalidItem = attachments.find((a) => a && a.valid === false);
+    if (status?.state === 'rejected' || invalidItem) {
+        return {
+            pillClass: 'is-rejected',
+            label: 'Rejected',
+            title: status?.reason || invalidItem?.error || 'Attachment upload rejected'
+        };
+    }
+    if (attachments.length > 0) {
+        return {
+            pillClass: 'is-uploaded',
+            label: attachments.length === 1 ? 'Uploaded' : `Uploaded (${attachments.length})`,
+            title: attachments.map((a) => a.filename).filter(Boolean).join(', ') || 'File uploaded'
+        };
+    }
+    return {
+        pillClass: 'is-not-uploaded',
+        label: 'Not uploaded',
+        title: status?.reason || 'No file uploaded — click to attach'
+    };
 }
 
 function renderCampaigns() {
     document.querySelector('#campaign-count').textContent = String(state.campaigns.length);
     elements.campaignsEmpty.classList.toggle('visible', state.campaigns.length === 0);
     syncCampaignBatchUi();
-    elements.campaignsBody.innerHTML = state.campaigns.map((campaign) => {
+    const anySending = state.campaigns.some((c) => c.status === 'sending');
+    const sortSelect = document.querySelector('#campaign-sort-select');
+    if (sortSelect) {
+        sortSelect.value = state.campaignSortMode || 'custom';
+        sortSelect.disabled = anySending || state.campaigns.length < 2;
+    }
+    const totalCampaigns = state.campaigns.length;
+    elements.campaignsBody.innerHTML = state.campaigns.map((campaign, idx) => {
         const selected = campaign.id === state.selectedCampaignId;
         const checked = state.checkedCampaignIds.has(campaign.id);
         const progress = Math.max(0, Math.min(100, Number(campaign.progress) || 0));
         const recipients = campaign.total || 0;
         const opened = campaign.opened === null || campaign.opened === undefined ? '—' : campaign.opened;
-        return `<tr data-campaign-id="${escapeHtml(campaign.id)}" class="${selected ? 'selected' : ''}">
+        const pill = campaignAttachmentPillInfo(campaign);
+        return `<tr data-campaign-id="${escapeHtml(campaign.id)}" draggable="${anySending ? 'false' : 'true'}" class="${selected ? 'selected' : ''}">
             <td><input class="campaign-select-check campaign-row-check" type="checkbox" data-check-campaign="${escapeHtml(campaign.id)}" ${checked ? 'checked' : ''} aria-label="Select ${escapeHtml(campaign.subject)}"></td>
+            <td class="campaign-order-cell">
+                <span class="drag-handle${anySending ? ' is-disabled' : ''}" title="${anySending ? 'Stop sending to reorder' : 'Drag to reorder'}" aria-hidden="true">⋮⋮</span>
+                <span class="order-num">${idx + 1}</span>
+                <span class="order-arrows">
+                    <button class="order-move-btn" type="button" data-move-campaign="${escapeHtml(campaign.id)}" data-move-dir="up" ${idx === 0 || anySending ? 'disabled' : ''} title="Move up" aria-label="Move ${escapeHtml(campaign.subject)} up">▲</button>
+                    <button class="order-move-btn" type="button" data-move-campaign="${escapeHtml(campaign.id)}" data-move-dir="down" ${idx === totalCampaigns - 1 || anySending ? 'disabled' : ''} title="Move down" aria-label="Move ${escapeHtml(campaign.subject)} down">▼</button>
+                </span>
+            </td>
             <td title="${escapeHtml(campaign.subject)}">${escapeHtml(campaign.subject)}</td>
             <td>${escapeHtml(campaign.category === 'All' ? 'All categories' : campaign.category)}</td>
+            <td class="campaign-files-cell"><button type="button" class="attach-status-pill ${pill.pillClass}" data-campaign-pill="${escapeHtml(campaign.id)}" title="${escapeHtml(pill.title)}"><span class="pill-dot"></span>${escapeHtml(pill.label)}</button></td>
             <td>${recipients}</td>
             <td>${campaign.sent || 0}</td>
             <td>${opened}</td>
@@ -710,9 +758,19 @@ function formatFileSize(bytes) {
     return `${(num / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function renderComposeAttachments() {
-    const box = document.querySelector('#campaign-attachments-box');
-    const items = state.composeDraft.attachments || [];
+function formatSequentialAttachmentNameClient(filename = 'file', emailIndex = 1) {
+    const cleanName = String(filename || 'file').split(/[/\\]/).pop() || 'file';
+    const seq = Math.max(1, Math.floor(Number(emailIndex) || 1));
+    if (seq <= 1) return cleanName;
+    const lastDot = cleanName.lastIndexOf('.');
+    if (lastDot > 0) {
+        return `${cleanName.slice(0, lastDot)}_${seq}${cleanName.slice(lastDot)}`;
+    }
+    return `${cleanName}_${seq}`;
+}
+
+function renderAttachmentChipList(box, items, { previewAttr, removeAttr, summaryEl = null } = {}) {
+    if (!box) return;
     box.innerHTML = items.map((file, idx) => {
         const ext = String(file.ext || (file.filename || '').split('.').pop() || '').toUpperCase() || 'FILE';
         const invalid = file.valid === false;
@@ -721,10 +779,67 @@ function renderComposeAttachments() {
             <span class="attach-type-badge">${escapeHtml(ext)}</span>
             <span>${escapeHtml(file.filename)} (${formatFileSize(file.size)})</span>
             ${invalid ? `<small>${escapeHtml(file.error || 'Invalid')}</small>` : ''}
-            <button class="attach-chip-btn" type="button" data-preview-attachment="${idx}" title="Preview ${escapeHtml(file.filename)}" aria-label="Preview ${escapeHtml(file.filename)}">👁</button>
-            <button class="attach-chip-btn" type="button" data-remove-attachment="${idx}" title="Remove ${escapeHtml(file.filename)}" aria-label="Remove ${escapeHtml(file.filename)}">×</button>
+            <button class="attach-chip-btn" type="button" ${previewAttr}="${idx}" title="Preview ${escapeHtml(file.filename)}" aria-label="Preview ${escapeHtml(file.filename)}">👁</button>
+            <button class="attach-chip-btn" type="button" ${removeAttr}="${idx}" title="Remove ${escapeHtml(file.filename)}" aria-label="Remove ${escapeHtml(file.filename)}">×</button>
         </span>`;
     }).join('');
+    if (summaryEl) {
+        const totalBytes = items.reduce((sum, f) => sum + (Number(f?.size) || 0), 0);
+        summaryEl.textContent = items.length === 0
+            ? '0 files'
+            : `${items.length} file${items.length === 1 ? '' : 's'} · ${formatFileSize(totalBytes)} / 25 MB`;
+    }
+}
+
+function appendUniqueAttachments(targetList, incomingFiles = []) {
+    const existingPaths = new Set(targetList.map((item) => item.path));
+    let added = 0;
+    for (const file of incomingFiles) {
+        if (!file || !file.path || existingPaths.has(file.path)) continue;
+        targetList.push(file);
+        existingPaths.add(file.path);
+        added += 1;
+    }
+    return added;
+}
+
+function wireAttachmentDropzone(boxEl, onFiles, onError) {
+    if (!boxEl) return;
+    boxEl.addEventListener('dragover', (event) => {
+        if (!event.dataTransfer?.types?.includes('Files')) return;
+        event.preventDefault();
+        boxEl.classList.add('is-drag-over');
+    });
+    boxEl.addEventListener('dragleave', (event) => {
+        if (!boxEl.contains(event.relatedTarget)) {
+            boxEl.classList.remove('is-drag-over');
+        }
+    });
+    boxEl.addEventListener('drop', async (event) => {
+        event.preventDefault();
+        boxEl.classList.remove('is-drag-over');
+        const dropped = Array.from(event.dataTransfer?.files || []);
+        if (!dropped.length) return;
+        try {
+            const paths = dropped.map((f) => api.getDroppedFilePath(f)).filter(Boolean);
+            if (!paths.length) {
+                onError('Could not read dropped file path(s). Use the file picker button instead.');
+                return;
+            }
+            const res = await api.inspectAttachments(paths);
+            if (!res.cancelled) onFiles(res.files || []);
+        } catch (error) {
+            onError(error.message || 'Could not attach dropped file(s).');
+        }
+    });
+}
+
+function renderComposeAttachments() {
+    renderAttachmentChipList(
+        document.querySelector('#campaign-attachments-box'),
+        state.composeDraft.attachments || [],
+        { previewAttr: 'data-preview-attachment', removeAttr: 'data-remove-attachment' }
+    );
 }
 
 function saveComposeSelection() {
@@ -877,6 +992,7 @@ function resetComposeEditor(campaign = null) {
         id: campaign?.id || null,
         mode,
         attachments: Array.isArray(campaign?.attachments) ? campaign.attachments.map((item) => ({ ...item })) : [],
+        sequentialAttachmentNames: campaign?.sequentialAttachmentNames !== false,
         savedRange: null,
         spellcheck: true,
         designDirty: false,
@@ -1519,10 +1635,39 @@ async function startCampaignById(campaignId) {
     }
 }
 
+async function reorderCampaignList(orderedIds, sortMode = 'custom', feedback = 'Campaign sending order updated.') {
+    if (state.campaigns.some((c) => c.status === 'sending')) {
+        showMessage('Stop the running campaign before reordering campaigns.', true);
+        return;
+    }
+    try {
+        state.campaignSortMode = sortMode;
+        state.campaigns = await api.reorderCampaigns(orderedIds);
+        renderCampaigns();
+        if (feedback) showMessage(feedback);
+    } catch (error) {
+        displayError(error);
+    }
+}
+
+async function moveCampaignByDirection(campaignId, direction) {
+    const ids = state.campaigns.map((c) => c.id);
+    const idx = ids.indexOf(campaignId);
+    if (idx < 0) return;
+    let target = idx;
+    if (direction === 'up') target = Math.max(0, idx - 1);
+    else if (direction === 'down') target = Math.min(ids.length - 1, idx + 1);
+    else if (direction === 'top') target = 0;
+    else if (direction === 'bottom') target = ids.length - 1;
+    if (target === idx) return;
+    const [moved] = ids.splice(idx, 1);
+    ids.splice(target, 0, moved);
+    await reorderCampaignList(ids, 'custom', 'Campaign sending order updated.');
+}
+
 async function startCampaignBatch(campaignIds) {
-    const selected = campaignIds
-        .map((id) => state.campaigns.find((entry) => entry.id === id))
-        .filter(Boolean);
+    const wanted = new Set(Array.isArray(campaignIds) ? campaignIds : [campaignIds]);
+    const selected = state.campaigns.filter((entry) => wanted.has(entry.id));
     if (selected.length === 0) {
         openCampaign();
         return;
@@ -1536,7 +1681,7 @@ async function startCampaignBatch(campaignIds) {
     const modeLabel = mode === 'rotate'
         ? `rotating across campaigns every ${rotatePerCampaign} email${rotatePerCampaign === 1 ? '' : 's'}`
         : 'serially (one campaign after another)';
-    const promptText = `Send ${selected.length} selected campaigns ${modeLabel}?\n\n• ${selected.map((c) => c.subject || 'Untitled').join('\n• ')}`;
+    const promptText = `Send ${selected.length} selected campaigns in configured order (${modeLabel})?\n\n${selected.map((c, i) => `${i + 1}. ${c.subject || 'Untitled'}`).join('\n')}`;
     if (!window.confirm(promptText)) return;
     try {
         await api.startCampaigns(selected.map((c) => c.id));
@@ -1549,7 +1694,10 @@ async function startCampaignBatch(campaignIds) {
 
 async function startSelectedCampaign() {
     if (state.checkedCampaignIds.size > 0) {
-        await startCampaignBatch(Array.from(state.checkedCampaignIds));
+        const orderedCheckedIds = state.campaigns
+            .filter((entry) => state.checkedCampaignIds.has(entry.id))
+            .map((entry) => entry.id);
+        await startCampaignBatch(orderedCheckedIds);
         return;
     }
     if (!state.selectedCampaignId) {
@@ -1649,6 +1797,19 @@ document.addEventListener('click', async (event) => {
     if (contactRow && !event.target.closest('button')) {
         const contact = state.contacts.find((entry) => entry.id === contactRow.dataset.contactId);
         if (contact) openContact(contact);
+    }
+
+    const pillCampaignId = event.target.closest('[data-campaign-pill]')?.dataset.campaignPill;
+    if (pillCampaignId) {
+        selectCampaignRow(pillCampaignId);
+        openBulkAttachModal(pillCampaignId);
+        return;
+    }
+
+    const moveBtn = event.target.closest('[data-move-campaign]');
+    if (moveBtn) {
+        await moveCampaignByDirection(moveBtn.dataset.moveCampaign, moveBtn.dataset.moveDir);
+        return;
     }
 
     const checkCampaignId = event.target.closest('[data-check-campaign]')?.dataset.checkCampaign;
@@ -2132,6 +2293,7 @@ async function saveComposeCampaign(startImmediately = false) {
             body,
             mode,
             attachments: state.composeDraft.attachments,
+            sequentialAttachmentNames: state.composeDraft.sequentialAttachmentNames !== false,
             senderConfig,
             dynamicConfig: dyn
         });
@@ -2153,27 +2315,40 @@ function closeCampaignContextMenu() {
     const menu = document.querySelector('#campaign-context-menu');
     const submenu = document.querySelector('#ctx-action-submenu');
     const parentBtn = document.querySelector('[data-campaign-ctx="action-parent"]');
+    const orderSub = document.querySelector('#ctx-order-submenu');
+    const orderBtn = document.querySelector('[data-campaign-ctx="order-parent"]');
     if (menu) menu.hidden = true;
     if (submenu) {
         submenu.hidden = true;
         submenu.classList.remove('open-left');
     }
+    if (orderSub) {
+        orderSub.hidden = true;
+        orderSub.classList.remove('open-left');
+    }
     if (parentBtn) parentBtn.setAttribute('aria-expanded', 'false');
+    if (orderBtn) orderBtn.setAttribute('aria-expanded', 'false');
     state.contextCampaignId = null;
 }
 
-function showActionSubmenu() {
+function showSubmenu(submenuEl, parentBtn) {
     const menu = document.querySelector('#campaign-context-menu');
-    const submenu = document.querySelector('#ctx-action-submenu');
-    const parentBtn = document.querySelector('[data-campaign-ctx="action-parent"]');
-    if (!menu || menu.hidden || !submenu) return;
-    submenu.hidden = false;
-    submenu.classList.remove('open-left');
-    const subRect = submenu.getBoundingClientRect();
+    if (!menu || menu.hidden || !submenuEl) return;
+    submenuEl.hidden = false;
+    submenuEl.classList.remove('open-left');
+    const subRect = submenuEl.getBoundingClientRect();
     if (subRect.right > window.innerWidth - 8) {
-        submenu.classList.add('open-left');
+        submenuEl.classList.add('open-left');
     }
     if (parentBtn) parentBtn.setAttribute('aria-expanded', 'true');
+}
+
+function showActionSubmenu() {
+    hideOrderSubmenu();
+    showSubmenu(
+        document.querySelector('#ctx-action-submenu'),
+        document.querySelector('[data-campaign-ctx="action-parent"]')
+    );
 }
 
 function hideActionSubmenu() {
@@ -2183,25 +2358,48 @@ function hideActionSubmenu() {
     if (parentBtn) parentBtn.setAttribute('aria-expanded', 'false');
 }
 
+function showOrderSubmenu() {
+    hideActionSubmenu();
+    showSubmenu(
+        document.querySelector('#ctx-order-submenu'),
+        document.querySelector('[data-campaign-ctx="order-parent"]')
+    );
+}
+
+function hideOrderSubmenu() {
+    const submenu = document.querySelector('#ctx-order-submenu');
+    const parentBtn = document.querySelector('[data-campaign-ctx="order-parent"]');
+    if (submenu) submenu.hidden = true;
+    if (parentBtn) parentBtn.setAttribute('aria-expanded', 'false');
+}
+
 function openCampaignContextMenu(campaignId, clientX, clientY) {
-    const campaign = state.campaigns.find((entry) => entry.id === campaignId);
-    if (!campaign) return;
+    const campaignIndex = state.campaigns.findIndex((entry) => entry.id === campaignId);
+    if (campaignIndex < 0) return;
+    const campaign = state.campaigns[campaignIndex];
     selectCampaignRow(campaignId);
     state.contextCampaignId = campaignId;
 
     const menu = document.querySelector('#campaign-context-menu');
     const anySending = state.campaigns.some((entry) => entry.status === 'sending');
     const isSending = campaign.status === 'sending';
+    const isFirst = campaignIndex === 0;
+    const isLast = campaignIndex === state.campaigns.length - 1;
 
     menu.querySelector('[data-campaign-ctx="start"]').disabled = anySending;
     menu.querySelector('[data-campaign-ctx="stop"]').disabled = !isSending;
     menu.querySelector('[data-campaign-ctx="restart"]').disabled = isSending;
+    menu.querySelector('[data-campaign-ctx="move-top"]').disabled = anySending || isFirst;
+    menu.querySelector('[data-campaign-ctx="move-up"]').disabled = anySending || isFirst;
+    menu.querySelector('[data-campaign-ctx="move-down"]').disabled = anySending || isLast;
+    menu.querySelector('[data-campaign-ctx="move-bottom"]').disabled = anySending || isLast;
     menu.querySelector('[data-campaign-ctx="auto-setting"]').disabled = isSending;
     menu.querySelector('[data-campaign-ctx="filter-settings"]').disabled = isSending;
     menu.querySelector('[data-campaign-ctx="modify"]').disabled = isSending;
     menu.querySelector('[data-campaign-ctx="delete"]').disabled = isSending;
 
     hideActionSubmenu();
+    hideOrderSubmenu();
     menu.hidden = false;
     const rect = menu.getBoundingClientRect();
     const x = Math.max(8, Math.min(clientX, window.innerWidth - rect.width - 8));
@@ -2371,6 +2569,10 @@ const ctxActionGroup = document.querySelector('#ctx-action-group');
 ctxActionGroup.addEventListener('mouseenter', showActionSubmenu);
 ctxActionGroup.addEventListener('mouseleave', hideActionSubmenu);
 
+const ctxOrderGroup = document.querySelector('#ctx-order-group');
+ctxOrderGroup.addEventListener('mouseenter', showOrderSubmenu);
+ctxOrderGroup.addEventListener('mouseleave', hideOrderSubmenu);
+
 document.querySelector('#campaign-context-menu').addEventListener('click', async (event) => {
     const item = event.target.closest('[data-campaign-ctx]');
     if (!item || item.disabled) return;
@@ -2380,6 +2582,13 @@ document.querySelector('#campaign-context-menu').addEventListener('click', async
         const submenu = document.querySelector('#ctx-action-submenu');
         if (submenu.hidden) showActionSubmenu();
         else hideActionSubmenu();
+        return;
+    }
+    if (action === 'order-parent') {
+        event.stopPropagation();
+        const submenu = document.querySelector('#ctx-order-submenu');
+        if (submenu.hidden) showOrderSubmenu();
+        else hideOrderSubmenu();
         return;
     }
 
@@ -2395,6 +2604,10 @@ document.querySelector('#campaign-context-menu').addEventListener('click', async
         await api.stopCampaign();
         showMessage('Stopping after the current message…');
     } else if (action === 'restart') await restartCampaignById(campaign.id);
+    else if (action === 'move-top') await moveCampaignByDirection(campaign.id, 'top');
+    else if (action === 'move-up') await moveCampaignByDirection(campaign.id, 'up');
+    else if (action === 'move-down') await moveCampaignByDirection(campaign.id, 'down');
+    else if (action === 'move-bottom') await moveCampaignByDirection(campaign.id, 'bottom');
     else if (action === 'auto-setting') openCampaignAutoSettings(campaign);
     else if (action === 'filter-settings') openCampaignFilterSettings(campaign);
     else if (action === 'modify') openCampaign(campaign);
@@ -2472,6 +2685,7 @@ document.querySelector('#campaign-filter-form').addEventListener('submit', async
 });
 
 document.querySelector('#campaigns-body').addEventListener('dblclick', (event) => {
+    if (event.target.closest('button, input')) return;
     const campaignRow = event.target.closest('[data-campaign-id]');
     if (!campaignRow) return;
     const campaign = state.campaigns.find((entry) => entry.id === campaignRow.dataset.campaignId);
@@ -2482,6 +2696,108 @@ document.querySelector('#campaigns-body').addEventListener('dblclick', (event) =
     }
     selectCampaignRow(campaign.id);
     openCampaign(campaign);
+});
+
+function clearCampaignDragHighlights() {
+    elements.campaignsBody.querySelectorAll('tr[data-campaign-id]').forEach((row) => {
+        row.classList.remove('is-dragging', 'is-drag-over-above', 'is-drag-over-below');
+    });
+}
+
+document.querySelector('#campaigns-body').addEventListener('dragstart', (event) => {
+    if (state.campaigns.some((c) => c.status === 'sending')) {
+        event.preventDefault();
+        return;
+    }
+    const row = event.target.closest('tr[data-campaign-id]');
+    if (!row) return;
+    state.draggingCampaignId = row.dataset.campaignId;
+    row.classList.add('is-dragging');
+    if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', state.draggingCampaignId);
+    }
+});
+
+document.querySelector('#campaigns-body').addEventListener('dragover', (event) => {
+    if (!state.draggingCampaignId) return;
+    const row = event.target.closest('tr[data-campaign-id]');
+    if (!row || row.dataset.campaignId === state.draggingCampaignId) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    const rect = row.getBoundingClientRect();
+    const above = event.clientY < rect.top + rect.height / 2;
+    clearCampaignDragHighlights();
+    elements.campaignsBody.querySelector(`tr[data-campaign-id="${CSS.escape(state.draggingCampaignId)}"]`)?.classList.add('is-dragging');
+    row.classList.add(above ? 'is-drag-over-above' : 'is-drag-over-below');
+});
+
+document.querySelector('#campaigns-body').addEventListener('dragleave', (event) => {
+    const row = event.target.closest('tr[data-campaign-id]');
+    if (row && !row.contains(event.relatedTarget)) {
+        row.classList.remove('is-drag-over-above', 'is-drag-over-below');
+    }
+});
+
+document.querySelector('#campaigns-body').addEventListener('drop', async (event) => {
+    if (!state.draggingCampaignId) return;
+    const targetRow = event.target.closest('tr[data-campaign-id]');
+    const sourceId = state.draggingCampaignId;
+    state.draggingCampaignId = null;
+    const above = targetRow ? targetRow.classList.contains('is-drag-over-above') : false;
+    clearCampaignDragHighlights();
+    if (!targetRow || targetRow.dataset.campaignId === sourceId) return;
+    event.preventDefault();
+
+    const ids = state.campaigns.map((c) => c.id);
+    const fromIdx = ids.indexOf(sourceId);
+    const toIdx = ids.indexOf(targetRow.dataset.campaignId);
+    if (fromIdx < 0 || toIdx < 0) return;
+
+    ids.splice(fromIdx, 1);
+    let insertAt = ids.indexOf(targetRow.dataset.campaignId);
+    if (!above) insertAt += 1;
+    ids.splice(insertAt, 0, sourceId);
+    await reorderCampaignList(ids, 'custom', 'Campaign sending order updated.');
+});
+
+document.querySelector('#campaigns-body').addEventListener('dragend', () => {
+    state.draggingCampaignId = null;
+    clearCampaignDragHighlights();
+});
+
+document.querySelector('#campaign-sort-select').addEventListener('change', async (event) => {
+    const sortBy = event.target.value || 'custom';
+    if (sortBy === 'custom') {
+        state.campaignSortMode = 'custom';
+        return;
+    }
+    const statusRank = { draft: 0, stopped: 1, failed: 2, finished: 3, sending: 4 };
+    const sorted = [...state.campaigns].sort((a, b) => {
+        if (sortBy === 'subject-asc') {
+            return String(a?.subject || a?.name || '').localeCompare(String(b?.subject || b?.name || ''), undefined, { sensitivity: 'base' });
+        }
+        if (sortBy === 'subject-desc') {
+            return String(b?.subject || b?.name || '').localeCompare(String(a?.subject || a?.name || ''), undefined, { sensitivity: 'base' });
+        }
+        if (sortBy === 'status') {
+            const ra = statusRank[String(a?.status || 'draft').toLowerCase()] ?? 9;
+            const rb = statusRank[String(b?.status || 'draft').toLowerCase()] ?? 9;
+            if (ra !== rb) return ra - rb;
+            return String(a?.subject || '').localeCompare(String(b?.subject || ''), undefined, { sensitivity: 'base' });
+        }
+        if (sortBy === 'recipients-desc') {
+            return (Number(b?.total) || 0) - (Number(a?.total) || 0);
+        }
+        if (sortBy === 'newest') {
+            return Date.parse(b?.updatedAt || b?.createdAt || 0) - Date.parse(a?.updatedAt || a?.createdAt || 0);
+        }
+        if (sortBy === 'oldest') {
+            return Date.parse(a?.updatedAt || a?.createdAt || 0) - Date.parse(b?.updatedAt || b?.createdAt || 0);
+        }
+        return 0;
+    });
+    await reorderCampaignList(sorted.map((c) => c.id), sortBy, 'Campaigns sorted and sending sequence saved.');
 });
 
 document.querySelector('#compose-maximize-btn').addEventListener('click', () => {
@@ -2690,20 +3006,232 @@ document.querySelectorAll('[data-compose-menu-action]').forEach((btn) => {
     });
 });
 
+function appendComposeAttachments(files = []) {
+    const added = appendUniqueAttachments(state.composeDraft.attachments, files);
+    renderComposeAttachments();
+    if (added > 0) showMessage(`Attached ${added} file${added === 1 ? '' : 's'} to campaign.`);
+}
+
 document.querySelector('#compose-attach-btn').addEventListener('click', async () => {
     try {
         const res = await api.pickAttachments();
         if (res.cancelled) return;
-        const existingPaths = new Set(state.composeDraft.attachments.map((item) => item.path));
-        for (const file of res.files) {
-            if (!existingPaths.has(file.path)) {
-                state.composeDraft.attachments.push(file);
-                existingPaths.add(file.path);
-            }
-        }
-        renderComposeAttachments();
+        appendComposeAttachments(res.files || []);
     } catch (error) {
         showComposeError(error.message || 'Could not attach file.');
+    }
+});
+
+wireAttachmentDropzone(
+    document.querySelector('#campaign-attachments-box'),
+    appendComposeAttachments,
+    showComposeError
+);
+
+// --- Bulk Attachment Modal (Campaigns Section) ---
+const bulkAttachState = {
+    files: []
+};
+
+function resolveBulkTargetCampaignIds(mode) {
+    if (mode === 'checked') {
+        return state.campaigns.filter((c) => state.checkedCampaignIds.has(c.id)).map((c) => c.id);
+    }
+    if (mode === 'selected') {
+        const target = state.campaigns.find((c) => c.id === state.selectedCampaignId);
+        return target ? [target.id] : [];
+    }
+    return state.campaigns.map((c) => c.id);
+}
+
+function renderBulkAttachOrderPreview() {
+    const previewEl = document.querySelector('#bulk-attach-order-preview');
+    const mode = document.querySelector('#bulk-attach-mode')?.value || 'all-to-each';
+    const targetMode = document.querySelector('#bulk-attach-target')?.value || 'all';
+    const targetIds = resolveBulkTargetCampaignIds(targetMode);
+    if (!previewEl || mode !== 'one-per-campaign' || targetIds.length === 0) {
+        if (previewEl) previewEl.hidden = true;
+        return;
+    }
+    const replace = document.querySelector('#bulk-attach-replace')?.checked === true;
+    const orderedCampaigns = targetIds
+        .map((id) => state.campaigns.find((c) => c.id === id))
+        .filter(Boolean);
+    previewEl.hidden = false;
+    previewEl.innerHTML = orderedCampaigns.map((campaign, idx) => {
+        const file = bulkAttachState.files[idx] || null;
+        let badgeClass = 'is-ok';
+        let label = '';
+        if (file) {
+            if (file.valid === false) {
+                badgeClass = 'is-bad';
+                label = `Rejected (${file.filename}: ${file.error || 'invalid'})`;
+            } else {
+                label = file.filename;
+            }
+        } else if (!replace && Array.isArray(campaign.attachments) && campaign.attachments.length > 0) {
+            label = `Keeps existing (${campaign.attachments.length})`;
+        } else {
+            badgeClass = 'is-bad';
+            label = 'Not uploaded';
+        }
+        return `<div class="bulk-preview-row">
+            <span class="bulk-preview-campaign">${idx + 1}. ${escapeHtml(campaign.subject || 'Untitled')}</span>
+            <span class="bulk-preview-file ${badgeClass}">${escapeHtml(label)}</span>
+        </div>`;
+    }).join('');
+}
+
+function renderBulkAttachFiles() {
+    renderAttachmentChipList(
+        document.querySelector('#bulk-attach-box'),
+        bulkAttachState.files,
+        {
+            previewAttr: 'data-preview-bulk-att',
+            removeAttr: 'data-remove-bulk-att',
+            summaryEl: document.querySelector('#bulk-attach-summary')
+        }
+    );
+    renderBulkAttachOrderPreview();
+}
+
+function openBulkAttachModal(forcedCampaignId = null) {
+    if (!state.campaigns.length) {
+        showMessage('Create a campaign first before adding bulk attachments.', true);
+        return;
+    }
+    const errEl = document.querySelector('#bulk-attach-error');
+    errEl.hidden = true;
+    errEl.textContent = '';
+
+    const checkedIds = resolveBulkTargetCampaignIds('checked');
+    const selectedCampaign = state.campaigns.find((c) => c.id === (forcedCampaignId || state.selectedCampaignId));
+    const targetSelect = document.querySelector('#bulk-attach-target');
+    const options = [];
+    if (checkedIds.length > 0) {
+        options.push(`<option value="checked">Checked campaigns (${checkedIds.length})</option>`);
+    }
+    if (selectedCampaign) {
+        options.push(`<option value="selected">Selected campaign: ${escapeHtml(selectedCampaign.subject || 'Untitled')}</option>`);
+    }
+    options.push(`<option value="all">All campaigns (${state.campaigns.length})</option>`);
+    targetSelect.innerHTML = options.join('');
+    if (forcedCampaignId && selectedCampaign) {
+        targetSelect.value = 'selected';
+    } else {
+        targetSelect.value = checkedIds.length > 0 ? 'checked' : (selectedCampaign ? 'selected' : 'all');
+    }
+
+    const initialIds = resolveBulkTargetCampaignIds(targetSelect.value);
+    const defaultMode = initialIds.length > 1 ? 'one-per-campaign' : 'all-to-each';
+    const modeSelect = document.querySelector('#bulk-attach-mode');
+    modeSelect.value = defaultMode;
+
+    const seedFiles = [];
+    let seqDefault = true;
+    if (initialIds.length === 1) {
+        const c = state.campaigns.find((entry) => entry.id === initialIds[0]);
+        if (c) {
+            appendUniqueAttachments(seedFiles, c.attachments || []);
+            seqDefault = c.sequentialAttachmentNames !== false;
+        }
+    }
+    bulkAttachState.files = seedFiles;
+    document.querySelector('#bulk-seq-attachments').checked = seqDefault;
+    document.querySelector('#bulk-attach-replace').checked = defaultMode === 'one-per-campaign';
+    renderBulkAttachFiles();
+    showDialog('bulk-attachment-dialog');
+}
+
+document.querySelector('#campaign-bulk-attach-btn').addEventListener('click', () => openBulkAttachModal(null));
+document.querySelector('#bulk-attach-target').addEventListener('change', renderBulkAttachOrderPreview);
+document.querySelector('#bulk-attach-mode').addEventListener('change', (event) => {
+    document.querySelector('#bulk-attach-replace').checked = event.target.value === 'one-per-campaign';
+    renderBulkAttachOrderPreview();
+});
+document.querySelector('#bulk-attach-replace').addEventListener('change', renderBulkAttachOrderPreview);
+
+document.querySelector('#bulk-attach-pick-btn').addEventListener('click', async () => {
+    const errEl = document.querySelector('#bulk-attach-error');
+    errEl.hidden = true;
+    try {
+        const res = await api.pickAttachments();
+        if (res.cancelled) return;
+        appendUniqueAttachments(bulkAttachState.files, res.files || []);
+        renderBulkAttachFiles();
+    } catch (error) {
+        errEl.textContent = error.message || 'Could not select files.';
+        errEl.hidden = false;
+    }
+});
+
+document.querySelector('#bulk-attach-clear-btn').addEventListener('click', () => {
+    bulkAttachState.files = [];
+    renderBulkAttachFiles();
+});
+
+document.querySelector('#bulk-attach-box').addEventListener('click', (event) => {
+    const previewIdx = event.target.closest('[data-preview-bulk-att]')?.dataset.previewBulkAtt;
+    if (previewIdx !== undefined) {
+        const file = bulkAttachState.files[Number(previewIdx)];
+        if (file) void openAttachmentPreview(file);
+        return;
+    }
+    const removeIdx = event.target.closest('[data-remove-bulk-att]')?.dataset.removeBulkAtt;
+    if (removeIdx !== undefined) {
+        bulkAttachState.files.splice(Number(removeIdx), 1);
+        renderBulkAttachFiles();
+    }
+});
+
+wireAttachmentDropzone(
+    document.querySelector('#bulk-attach-box'),
+    (files) => {
+        appendUniqueAttachments(bulkAttachState.files, files);
+        renderBulkAttachFiles();
+    },
+    (msg) => {
+        const errEl = document.querySelector('#bulk-attach-error');
+        errEl.textContent = msg;
+        errEl.hidden = false;
+    }
+);
+
+document.querySelector('#bulk-attachment-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const errEl = document.querySelector('#bulk-attach-error');
+    errEl.hidden = true;
+    const targetMode = document.querySelector('#bulk-attach-target').value;
+    const distributionMode = document.querySelector('#bulk-attach-mode').value;
+    const campaignIds = resolveBulkTargetCampaignIds(targetMode);
+    if (!campaignIds.length) {
+        errEl.textContent = 'No target campaigns selected.';
+        errEl.hidden = false;
+        return;
+    }
+    try {
+        const seqEnabled = document.querySelector('#bulk-seq-attachments').checked;
+        const replace = document.querySelector('#bulk-attach-replace').checked;
+        state.campaigns = await api.applyBulkAttachments({
+            campaignIds,
+            attachments: bulkAttachState.files,
+            distributionMode,
+            sequentialAttachmentNames: seqEnabled,
+            replace
+        });
+        renderCampaigns();
+        hideDialog('bulk-attachment-dialog');
+        const updatedSet = new Set(campaignIds);
+        const rejectedCount = state.campaigns.filter((c) => updatedSet.has(c.id) && c.attachmentStatus?.state === 'rejected').length;
+        const uploadedCount = state.campaigns.filter((c) => updatedSet.has(c.id) && c.attachmentStatus?.state === 'uploaded').length;
+        if (rejectedCount > 0) {
+            showMessage(`Attachments updated: ${uploadedCount} uploaded, ${rejectedCount} rejected.`, true);
+        } else {
+            showMessage(`Attachments applied to ${campaignIds.length} campaign${campaignIds.length === 1 ? '' : 's'} (${uploadedCount} uploaded).`);
+        }
+    } catch (error) {
+        errEl.textContent = error.message || 'Could not apply bulk attachments.';
+        errEl.hidden = false;
     }
 });
 
@@ -3354,6 +3882,30 @@ function applyPersonalizationClient(template, recipient = {}, dynamicRow = null)
     });
 }
 
+function sanitizePreviewDocumentHtml(html) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(String(html || ''), 'text/html');
+    doc.querySelectorAll('script, iframe, object, embed, base, meta').forEach((node) => node.remove());
+    doc.querySelectorAll('*').forEach((el) => {
+        for (const attr of [...el.attributes]) {
+            const name = attr.name.toLowerCase();
+            const val = String(attr.value || '').trim().toLowerCase();
+            if (name.startsWith('on') || ((name === 'href' || name === 'src') && (val.startsWith('javascript:') || val.startsWith('vbscript:')))) {
+                el.removeAttribute(attr.name);
+            }
+        }
+    });
+    const headStyles = [...doc.head.querySelectorAll('style')]
+        .map((styleEl) => styleEl.textContent || '')
+        .filter(Boolean)
+        .join('\n');
+    const bodyStyle = doc.body.getAttribute('style') || '';
+    const baseCss = `:host{display:block;color:#1f242b;font-family:Arial,sans-serif;font-size:14px;line-height:1.5;word-break:break-word;}img{max-width:100%;height:auto;}table{max-width:100%;}p:first-child{margin-top:0;}`;
+    const styleBlock = `<style>${baseCss}${headStyles ? '\n' + headStyles : ''}</style>`;
+    const bodyInner = doc.body.innerHTML;
+    return `${styleBlock}<div class="preview-email-root"${bodyStyle ? ` style="${escapeHtml(bodyStyle)}"` : ''}>${bodyInner}</div>`;
+}
+
 function renderEmailPreviewStep() {
     const { items, index } = state.previewState;
     const item = items[index] || {};
@@ -3370,7 +3922,8 @@ function renderEmailPreviewStep() {
     if (item.isHtml) {
         frame.hidden = false;
         textPre.hidden = true;
-        frame.srcdoc = item.bodyHtml || '';
+        const shadow = frame.shadowRoot || frame.attachShadow({ mode: 'open' });
+        shadow.innerHTML = sanitizePreviewDocumentHtml(item.bodyHtml || '');
     } else {
         frame.hidden = true;
         textPre.hidden = false;
@@ -3382,7 +3935,7 @@ document.querySelector('#compose-preview-btn').addEventListener('click', () => {
     const dyn = state.composeDraft.dynamicConfig || {};
     const subjectTpl = document.querySelector('#campaign-subject').value.trim();
     const mode = state.composeDraft.mode;
-    const rawHtml = currentComposeHtml();
+    const rawHtml = currentComposeHtml() || (mode === 'design' ? document.querySelector('#compose-design-editor').innerHTML.trim() : '');
     const rawText = mode === 'text' ? document.querySelector('#compose-text-editor').value : htmlToPlainTextClient(rawHtml);
 
     const category = document.querySelector('#campaign-category').value || 'All';
@@ -3400,7 +3953,8 @@ document.querySelector('#compose-preview-btn').addEventListener('click', () => {
     );
     const customFromName = document.querySelector('#campaign-sender-name')?.value.trim() || '';
     const customFromEmail = document.querySelector('#campaign-sender-email')?.value.trim() || '';
-    const attachList = (state.composeDraft.attachments || []).map((a) => `${a.filename} (${formatFileSize(a.size)})`).join(', ') || 'None';
+    const seqRenameEnabled = state.composeDraft.sequentialAttachmentNames !== false;
+    const rawAttachments = state.composeDraft.attachments || [];
 
     const globalPool = Array.isArray(state.settings?.senderNames) ? state.settings.senderNames : [];
     const rotateGlobal = state.settings?.rotateSenderNames !== false && globalPool.length > 0;
@@ -3432,7 +3986,7 @@ document.querySelector('#compose-preview-btn').addEventListener('click', () => {
         });
     }
 
-    state.previewState.items = previewPlan.slice(0, 50).map(({ recipient, sender, fromName }) => {
+    state.previewState.items = previewPlan.slice(0, 50).map(({ recipient, sender, fromName }, idx) => {
         const fromEmail = customFromEmail || sender.email;
         const dynRow = recipient.dynamicRow || null;
         const subjSrc = (dyn.subjectMode === 'dynamic' && dynRow?.subject) ? dynRow.subject : subjectTpl;
@@ -3440,6 +3994,13 @@ document.querySelector('#compose-preview-btn').addEventListener('click', () => {
         const bodySrc = usesDynBody ? dynRow.body : (mode === 'text' ? rawText : rawHtml);
         const rendered = applyPersonalizationClient(bodySrc, recipient, dynRow);
         const isHtml = usesDynBody ? /<\s*(html|body|div|p|table|span|br|h[1-6])\b/i.test(rendered) : mode !== 'text';
+        const emailSeq = idx + 1;
+        const attachmentsText = rawAttachments.length > 0
+            ? rawAttachments.map((a) => {
+                const name = seqRenameEnabled ? formatSequentialAttachmentNameClient(a.filename, emailSeq) : a.filename;
+                return `${name} (${formatFileSize(a.size)})`;
+            }).join(', ')
+            : 'None';
         return {
             from: `${fromName} <${fromEmail}>`,
             to: recipient.email,
@@ -3447,7 +4008,7 @@ document.querySelector('#compose-preview-btn').addEventListener('click', () => {
             isHtml,
             bodyHtml: isHtml ? rendered : '',
             bodyText: isHtml ? '' : rendered,
-            attachmentsText: attachList
+            attachmentsText
         };
     });
     state.previewState.index = 0;

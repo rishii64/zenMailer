@@ -889,6 +889,163 @@ function validateAttachments(attachments = []) {
     };
 }
 
+function formatSequentialAttachmentName(filename = 'file', emailIndex = 1) {
+    const cleanName = String(filename || 'file').split(/[/\\]/).pop() || 'file';
+    const seq = Math.max(1, Math.floor(Number(emailIndex) || 1));
+    if (seq <= 1) return cleanName;
+    const lastDot = cleanName.lastIndexOf('.');
+    if (lastDot > 0) {
+        return `${cleanName.slice(0, lastDot)}_${seq}${cleanName.slice(lastDot)}`;
+    }
+    return `${cleanName}_${seq}`;
+}
+
+function buildSequentialAttachments(attachments = [], emailIndex = 1, enabled = true) {
+    const list = Array.isArray(attachments) ? attachments : [];
+    const renameEnabled = enabled !== false;
+    return list
+        .filter((item) => item && item.path)
+        .map((item) => {
+            const originalName = String(item.filename || item.path).split(/[/\\]/).pop() || 'file';
+            return {
+                filename: renameEnabled ? formatSequentialAttachmentName(originalName, emailIndex) : originalName,
+                path: item.path
+            };
+        });
+}
+
+function assignBulkAttachmentsToCampaigns(orderedCampaigns = [], files = [], options = {}) {
+    const campaigns = Array.isArray(orderedCampaigns) ? orderedCampaigns : [];
+    const fileList = Array.isArray(files) ? files : [];
+    const mode = options.distributionMode === 'one-per-campaign' ? 'one-per-campaign' : 'all-to-each';
+    const replace = options.replace === true;
+    const sequentialAttachmentNames = options.sequentialAttachmentNames !== false;
+    const nowIso = options.updatedAt || new Date().toISOString();
+
+    const mergeAttachments = (existing = [], incoming = []) => {
+        if (replace) return incoming;
+        const byPath = new Map();
+        for (const item of Array.isArray(existing) ? existing : []) {
+            if (item && item.path) byPath.set(item.path, item);
+        }
+        for (const item of incoming) {
+            if (item && item.path) byPath.set(item.path, item);
+        }
+        return [...byPath.values()];
+    };
+
+    if (mode === 'one-per-campaign') {
+        return campaigns.map((campaign, idx) => {
+            const existingAttachments = Array.isArray(campaign?.attachments) ? campaign.attachments : [];
+            const assignedFile = fileList[idx] || null;
+
+            if (!assignedFile) {
+                const nextAttachments = replace ? [] : existingAttachments;
+                return {
+                    ...campaign,
+                    attachments: nextAttachments,
+                    sequentialAttachmentNames,
+                    attachmentStatus: nextAttachments.length > 0
+                        ? { state: 'uploaded', count: nextAttachments.length, reason: '' }
+                        : { state: 'none', count: 0, reason: 'No file assigned for this position in order' },
+                    updatedAt: nowIso
+                };
+            }
+
+            const singleValidation = validateAttachments([assignedFile]);
+            if (!singleValidation.valid) {
+                const nextAttachments = replace ? [] : existingAttachments;
+                return {
+                    ...campaign,
+                    attachments: nextAttachments,
+                    sequentialAttachmentNames,
+                    attachmentStatus: {
+                        state: 'rejected',
+                        count: nextAttachments.length,
+                        reason: singleValidation.errors[0] || 'File rejected'
+                    },
+                    updatedAt: nowIso
+                };
+            }
+
+            const candidateAttachments = mergeAttachments(existingAttachments, singleValidation.items);
+            const combinedValidation = validateAttachments(candidateAttachments);
+            if (!combinedValidation.valid) {
+                return {
+                    ...campaign,
+                    attachments: existingAttachments,
+                    sequentialAttachmentNames,
+                    attachmentStatus: {
+                        state: 'rejected',
+                        count: existingAttachments.length,
+                        reason: combinedValidation.errors[0] || 'Attachment limit exceeded'
+                    },
+                    updatedAt: nowIso
+                };
+            }
+
+            return {
+                ...campaign,
+                attachments: combinedValidation.items,
+                sequentialAttachmentNames,
+                attachmentStatus: {
+                    state: combinedValidation.items.length > 0 ? 'uploaded' : 'none',
+                    count: combinedValidation.items.length,
+                    reason: ''
+                },
+                updatedAt: nowIso
+            };
+        });
+    }
+
+    const batchValidation = validateAttachments(fileList);
+    return campaigns.map((campaign) => {
+        const existingAttachments = Array.isArray(campaign?.attachments) ? campaign.attachments : [];
+        if (!batchValidation.valid) {
+            const nextAttachments = replace ? [] : existingAttachments;
+            return {
+                ...campaign,
+                attachments: nextAttachments,
+                sequentialAttachmentNames,
+                attachmentStatus: {
+                    state: 'rejected',
+                    count: nextAttachments.length,
+                    reason: batchValidation.errors[0] || 'One or more files rejected'
+                },
+                updatedAt: nowIso
+            };
+        }
+
+        const candidateAttachments = mergeAttachments(existingAttachments, batchValidation.items);
+        const combinedValidation = validateAttachments(candidateAttachments);
+        if (!combinedValidation.valid) {
+            return {
+                ...campaign,
+                attachments: existingAttachments,
+                sequentialAttachmentNames,
+                attachmentStatus: {
+                    state: 'rejected',
+                    count: existingAttachments.length,
+                    reason: combinedValidation.errors[0] || 'Total attachment limit exceeded'
+                },
+                updatedAt: nowIso
+            };
+        }
+
+        return {
+            ...campaign,
+            attachments: combinedValidation.items,
+            sequentialAttachmentNames,
+            attachmentStatus: {
+                state: combinedValidation.items.length > 0 ? 'uploaded' : 'none',
+                count: combinedValidation.items.length,
+                reason: ''
+            },
+            updatedAt: nowIso
+        };
+    });
+}
+
 function classifyDeliveryFailure(error) {
     const code = Number(error?.responseCode || 0);
     const msg = String(error?.message || error || '').toLowerCase();
@@ -1139,6 +1296,87 @@ function computeAnalyticsSummary({ campaigns = [], smtpProfiles = [], deliveryLo
     };
 }
 
+function reorderCampaigns(campaigns, orderedIds = []) {
+    const list = Array.isArray(campaigns) ? campaigns : [];
+    const byId = new Map(list.filter((c) => c && c.id).map((c) => [c.id, c]));
+    const seen = new Set();
+    const reordered = [];
+
+    for (const id of Array.isArray(orderedIds) ? orderedIds : []) {
+        if (!byId.has(id) || seen.has(id)) continue;
+        seen.add(id);
+        reordered.push(byId.get(id));
+    }
+    for (const campaign of list) {
+        if (!campaign || !campaign.id || seen.has(campaign.id)) continue;
+        seen.add(campaign.id);
+        reordered.push(campaign);
+    }
+    return reordered.map((campaign, idx) => ({ ...campaign, order: idx }));
+}
+
+function moveCampaignInOrder(campaigns, id, action) {
+    const list = Array.isArray(campaigns) ? [...campaigns] : [];
+    const fromIndex = list.findIndex((c) => c && c.id === id);
+    if (fromIndex < 0) return list;
+
+    let toIndex = fromIndex;
+    if (action === 'up') toIndex = Math.max(0, fromIndex - 1);
+    else if (action === 'down') toIndex = Math.min(list.length - 1, fromIndex + 1);
+    else if (action === 'top') toIndex = 0;
+    else if (action === 'bottom') toIndex = list.length - 1;
+    else if (typeof action === 'number' && Number.isFinite(action)) {
+        toIndex = Math.max(0, Math.min(list.length - 1, Math.floor(action)));
+    }
+    if (toIndex === fromIndex) return list.map((c, idx) => ({ ...c, order: idx }));
+
+    const [moved] = list.splice(fromIndex, 1);
+    list.splice(toIndex, 0, moved);
+    return list.map((c, idx) => ({ ...c, order: idx }));
+}
+
+function sortCampaignsList(campaigns, sortBy = 'custom') {
+    const list = Array.isArray(campaigns) ? [...campaigns] : [];
+    if (!sortBy || sortBy === 'custom') {
+        return list.map((c, idx) => ({ ...c, order: idx }));
+    }
+
+    const statusRank = { draft: 0, stopped: 1, failed: 2, finished: 3, sending: 4 };
+    list.sort((a, b) => {
+        if (sortBy === 'subject-asc') {
+            return String(a?.subject || a?.name || '').localeCompare(String(b?.subject || b?.name || ''), undefined, { sensitivity: 'base' });
+        }
+        if (sortBy === 'subject-desc') {
+            return String(b?.subject || b?.name || '').localeCompare(String(a?.subject || a?.name || ''), undefined, { sensitivity: 'base' });
+        }
+        if (sortBy === 'status') {
+            const ra = statusRank[String(a?.status || 'draft').toLowerCase()] ?? 9;
+            const rb = statusRank[String(b?.status || 'draft').toLowerCase()] ?? 9;
+            if (ra !== rb) return ra - rb;
+            return String(a?.subject || '').localeCompare(String(b?.subject || ''), undefined, { sensitivity: 'base' });
+        }
+        if (sortBy === 'recipients-desc') {
+            return (Number(b?.total) || 0) - (Number(a?.total) || 0);
+        }
+        if (sortBy === 'newest') {
+            return Date.parse(b?.updatedAt || b?.createdAt || 0) - Date.parse(a?.updatedAt || a?.createdAt || 0);
+        }
+        if (sortBy === 'oldest') {
+            return Date.parse(a?.updatedAt || a?.createdAt || 0) - Date.parse(b?.updatedAt || b?.createdAt || 0);
+        }
+        return 0;
+    });
+    return list.map((c, idx) => ({ ...c, order: idx }));
+}
+
+function orderSelectedCampaigns(campaigns, selectedIds) {
+    const list = Array.isArray(campaigns) ? campaigns : [];
+    const wanted = selectedIds instanceof Set
+        ? selectedIds
+        : new Set(Array.isArray(selectedIds) ? selectedIds : [selectedIds]);
+    return list.filter((c) => c && c.id && wanted.has(c.id));
+}
+
 function buildCsvReport(rows, columns) {
     const escapeCell = (value) => {
         const str = String(value ?? '');
@@ -1156,9 +1394,11 @@ module.exports = {
     MAX_ATTACHMENT_FILE_BYTES,
     MAX_TOTAL_ATTACHMENTS_BYTES,
     applyPersonalizationTags,
+    assignBulkAttachmentsToCampaigns,
     buildCampaignBatchQueue,
     buildCsvReport,
     buildDeliveryQueue,
+    buildSequentialAttachments,
     buildSerialDeliveryQueue,
     classifyAttachmentType,
     classifyDeliveryFailure,
@@ -1167,17 +1407,22 @@ module.exports = {
     consentFromValue,
     eligibleRecipients,
     filterRecipients,
+    formatSequentialAttachmentName,
     isCampaignEligible,
     mapDynamicCampaignData,
     mapRowsToContacts,
+    moveCampaignInOrder,
     nextSenderName,
     normalizeCampaignSendingMode,
     normalizeDeliveryMode,
+    orderSelectedCampaigns,
     parseContactsCsv,
     parseSenderNamesText,
+    reorderCampaigns,
     resolveProfileSenderNames,
     resolveSenderNameForSend,
     sendSequentially,
+    sortCampaignsList,
     suggestImportMapping,
     validateAttachments
 };

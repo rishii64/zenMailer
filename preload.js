@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('zenMailer', {
     loadData: () => ipcRenderer.invoke('app:load-data'),
@@ -13,7 +13,10 @@ contextBridge.exposeInMainWorld('zenMailer', {
     reparseTextImport: (payload) => ipcRenderer.invoke('contacts:reparse-text', payload),
     commitImport: (payload) => ipcRenderer.invoke('contacts:commit-import', payload),
     saveCampaign: (campaign) => ipcRenderer.invoke('campaigns:save', campaign),
+    reorderCampaigns: (orderedIds) => ipcRenderer.invoke('campaigns:reorder', orderedIds),
     pickAttachments: () => ipcRenderer.invoke('campaigns:pick-attachments'),
+    inspectAttachments: (paths) => ipcRenderer.invoke('campaigns:inspect-attachments', paths),
+    getDroppedFilePath: (file) => (webUtils && typeof webUtils.getPathForFile === 'function' ? webUtils.getPathForFile(file) : (file?.path || '')),
     readAttachmentPreview: (payload) => ipcRenderer.invoke('campaigns:read-attachment-preview', payload),
     pickTemplateFile: () => ipcRenderer.invoke('campaigns:pick-template-file'),
     pickDynamicSource: () => ipcRenderer.invoke('campaigns:pick-dynamic-source'),
@@ -25,6 +28,7 @@ contextBridge.exposeInMainWorld('zenMailer', {
     stopCampaign: () => ipcRenderer.invoke('campaigns:stop'),
     restartCampaign: (id) => ipcRenderer.invoke('campaigns:restart', id),
     updateCampaignSettings: (payload) => ipcRenderer.invoke('campaigns:update-settings', payload),
+    applyBulkAttachments: (payload) => ipcRenderer.invoke('campaigns:bulk-attach', payload),
     deleteCampaign: (id) => ipcRenderer.invoke('campaigns:delete', id),
     getSettings: () => ipcRenderer.invoke('settings:get'),
     saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),

@@ -6,9 +6,11 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const {
     applyPersonalizationTags,
+    assignBulkAttachmentsToCampaigns,
     buildCampaignBatchQueue,
     buildCsvReport,
     buildDeliveryQueue,
+    buildSequentialAttachments,
     classifyAttachmentType,
     classifyDeliveryFailure,
     computeAnalyticsSummary,
@@ -20,8 +22,10 @@ const {
     nextSenderName,
     normalizeCampaignSendingMode,
     normalizeDeliveryMode,
+    orderSelectedCampaigns,
     parseContactsCsv,
     parseSenderNamesText,
+    reorderCampaigns,
     resolveProfileSenderNames,
     resolveSenderNameForSend,
     sendSequentially,
@@ -622,7 +626,20 @@ async function runCampaignBatch(campaigns) {
         for (const campaign of campaigns) {
             const attachmentValidation = await validateCampaignAttachmentsOnDisk(campaign.attachments || []);
             if (!attachmentValidation.valid) {
+                campaign.attachmentStatus = {
+                    state: 'rejected',
+                    count: (campaign.attachments || []).length,
+                    reason: attachmentValidation.errors[0] || 'One or more attachments are invalid.'
+                };
+                emitCampaignUpdate(campaign);
                 throw new Error(attachmentValidation.errors[0] || `One or more attachments are invalid in "${campaign.subject}".`);
+            }
+            if ((campaign.attachments || []).length > 0) {
+                campaign.attachmentStatus = {
+                    state: 'uploaded',
+                    count: campaign.attachments.length,
+                    reason: ''
+                };
             }
             const entries = await resolvePooledTransporters(campaign.senderConfig);
             const recipients = effectiveCampaignRecipients(campaign);
@@ -643,11 +660,15 @@ async function runCampaignBatch(campaigns) {
                     .filter((item) => item && item.path)
                     .map((item) => ({ filename: item.filename || path.basename(item.path), path: item.path }))
                 : [];
+            const emailSequenceOffset = auto.skipPreviouslySent === true
+                ? previousResults.filter((entry) => entry && entry.status === 'sent').length
+                : 0;
             campaignStates.set(campaign.id, {
                 campaign,
                 entries,
                 attachments,
                 auto,
+                emailSequence: emailSequenceOffset,
                 outcomes: [],
                 consecutiveFailures: 0,
                 total: queue.length
@@ -744,13 +765,22 @@ async function runCampaignBatch(campaigns) {
                 const fromEmail = String(senderConfig.fromEmail || '').trim() || current.profile.email;
                 const replyTo = String(senderConfig.replyTo || '').trim();
 
+                if (cState) cState.emailSequence += 1;
+                const mailAttachments = cState
+                    ? buildSequentialAttachments(
+                        cState.attachments,
+                        cState.emailSequence,
+                        campaign.sequentialAttachmentNames !== false
+                    )
+                    : [];
+
                 const mail = {
                     from: { name: fromName, address: fromEmail },
                     ...(replyTo ? { replyTo } : {}),
                     to: recipient.email,
                     subject,
                     text,
-                    attachments: cState ? cState.attachments : []
+                    attachments: mailAttachments
                 };
 
                 if (usesDynamicBody) {
@@ -1099,6 +1129,12 @@ function registerIpcHandlers() {
             html,
             mode,
             attachments: attachmentValidation.items,
+            attachmentStatus: {
+                state: attachmentValidation.items.length > 0 ? 'uploaded' : 'none',
+                count: attachmentValidation.items.length,
+                reason: ''
+            },
+            sequentialAttachmentNames: input.sequentialAttachmentNames !== false,
             senderConfig,
             dynamicConfig,
             category: String(input.category || 'All'),
@@ -1117,13 +1153,52 @@ function registerIpcHandlers() {
         const existingIndex = store.campaigns.findIndex((entry) => entry.id === campaign.id);
         if (existingIndex < 0) store.campaigns.unshift(campaign);
         else store.campaigns[existingIndex] = { ...store.campaigns[existingIndex], ...campaign };
+        store.campaigns = store.campaigns.map((entry, idx) => ({ ...entry, order: idx }));
         await persistStore();
         return store.campaigns;
     });
 
+    ipcMain.handle('campaigns:reorder', async (_event, orderedIds = []) => {
+        if (activeCampaign) {
+            throw new Error('Stop sending before reordering campaigns.');
+        }
+        store.campaigns = reorderCampaigns(store.campaigns, orderedIds);
+        await persistStore();
+        return store.campaigns;
+    });
+
+    async function inspectAttachmentPaths(filePaths = []) {
+        const cleanPaths = Array.from(new Set(
+            (Array.isArray(filePaths) ? filePaths : [])
+                .map((p) => String(p || '').trim())
+                .filter(Boolean)
+        ));
+        const files = [];
+        for (const filePath of cleanPaths) {
+            try {
+                const stat = await fs.stat(filePath);
+                if (!stat.isFile()) continue;
+                files.push({
+                    filename: path.basename(filePath),
+                    path: filePath,
+                    size: stat.size
+                });
+            } catch (_err) {
+                files.push({
+                    filename: path.basename(filePath),
+                    path: filePath,
+                    size: 0,
+                    missing: true
+                });
+            }
+        }
+        const validation = validateAttachments(files);
+        return { cancelled: files.length === 0, files: validation.items, validation };
+    }
+
     ipcMain.handle('campaigns:pick-attachments', async () => {
         const selection = await dialog.showOpenDialog(mainWindow, {
-            title: 'Attach File',
+            title: 'Bulk Attach Files',
             filters: [
                 {
                     name: 'Supported attachments (Images, PDF, Word, Excel, Docs)',
@@ -1134,17 +1209,11 @@ function registerIpcHandlers() {
             properties: ['openFile', 'multiSelections']
         });
         if (selection.canceled || !selection.filePaths.length) return { cancelled: true };
+        return inspectAttachmentPaths(selection.filePaths);
+    });
 
-        const files = await Promise.all(selection.filePaths.map(async (filePath) => {
-            const stat = await fs.stat(filePath);
-            return {
-                filename: path.basename(filePath),
-                path: filePath,
-                size: stat.size
-            };
-        }));
-        const validation = validateAttachments(files);
-        return { cancelled: false, files: validation.items, validation };
+    ipcMain.handle('campaigns:inspect-attachments', async (_event, filePaths = []) => {
+        return inspectAttachmentPaths(filePaths);
     });
 
     ipcMain.handle('campaigns:read-attachment-preview', async (_event, payload = {}) => {
@@ -1302,9 +1371,7 @@ function registerIpcHandlers() {
         const uniqueIds = Array.from(new Set((Array.isArray(ids) ? ids : [ids]).filter(Boolean)));
         if (uniqueIds.length === 0) throw new Error('Select at least one campaign first.');
 
-        const selectedCampaigns = uniqueIds
-            .map((id) => store.campaigns.find((entry) => entry.id === id))
-            .filter(Boolean);
+        const selectedCampaigns = orderSelectedCampaigns(store.campaigns, uniqueIds);
         if (selectedCampaigns.length === 0) throw new Error('Select a campaign first.');
 
         const normalizedSettings = ensureNormalizedSettings(store.settings);
@@ -1415,6 +1482,56 @@ function registerIpcHandlers() {
             };
         }
         store.campaigns[index] = next;
+        await persistStore();
+        return store.campaigns;
+    });
+
+    ipcMain.handle('campaigns:bulk-attach', async (_event, payload = {}) => {
+        const ids = Array.from(new Set((Array.isArray(payload.campaignIds) ? payload.campaignIds : []).filter(Boolean)));
+        if (ids.length === 0) throw new Error('Select at least one target campaign.');
+
+        const orderedTargets = orderSelectedCampaigns(store.campaigns, ids);
+        if (orderedTargets.length === 0) throw new Error('Select at least one valid target campaign.');
+
+        for (const target of orderedTargets) {
+            if (activeCampaign?.id === target.id || activeCampaign?.ids?.includes(target.id) || target.status === 'sending') {
+                throw new Error(`Stop "${target.subject || 'running campaign'}" before modifying its attachments.`);
+            }
+        }
+
+        const rawFiles = Array.isArray(payload.attachments) ? payload.attachments : [];
+        const checkedFiles = [];
+        for (const item of rawFiles) {
+            if (!item || !item.path) continue;
+            let size = Number(item.size) || 0;
+            let missing = false;
+            try {
+                const stat = await fs.stat(item.path);
+                if (!stat.isFile()) missing = true;
+                else size = stat.size;
+            } catch (_err) {
+                missing = true;
+            }
+            checkedFiles.push({
+                filename: item.filename || path.basename(item.path),
+                path: item.path,
+                size,
+                missing
+            });
+        }
+
+        const distributionMode = payload.distributionMode === 'one-per-campaign' ? 'one-per-campaign' : 'all-to-each';
+        const replace = payload.replace === true;
+        const sequentialAttachmentNames = payload.sequentialAttachmentNames !== false;
+        const updatedTargets = assignBulkAttachmentsToCampaigns(orderedTargets, checkedFiles, {
+            distributionMode,
+            replace,
+            sequentialAttachmentNames,
+            updatedAt: new Date().toISOString()
+        });
+
+        const byId = new Map(updatedTargets.map((c) => [c.id, c]));
+        store.campaigns = store.campaigns.map((entry) => byId.get(entry.id) || entry);
         await persistStore();
         return store.campaigns;
     });
