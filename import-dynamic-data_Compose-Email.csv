@@ -1,0 +1,4 @@
+name,subject,email,company,plan,discount_code,body
+`Alice Verma`,`Acme Corp: Your Pro invite`,`alice@example.com`,`Acme Corp`,`Pro`,`WELCOME20`,"`Hi Alice Verma, activate Pro for Acme Corp using code WELCOME20.`"
+`Bob Nair`,`Welcome Bob Nair to Northstar`,`bob@example.com`,`Northstar`,`Starter`,`START10`,"`Hi Bob Nair, enjoy 10% off Starter with code START10.`"
+`Carol Sen`,`Special offer for ZenLabs`,`carol@example.com`,`ZenLabs`,`Enterprise`,`VIP50`,"`Hello Carol Sen, your Enterprise code is VIP50.`"
