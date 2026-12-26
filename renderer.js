@@ -2,6 +2,7 @@ const api = window.zenMailer;
 const state = {
     contacts: [],
     campaigns: [],
+    categories: [],
     settings: {},
     activeCategory: 'All',
     selectedCampaignId: null,
@@ -134,7 +135,24 @@ function displayError(error) {
 }
 
 function categories() {
-    return [...new Set(state.contacts.map((contact) => contact.category || 'General'))].sort((a, b) => a.localeCompare(b));
+    const seen = new Set();
+    const out = [];
+    const add = (raw) => {
+        const clean = String(raw || '').trim();
+        if (!clean) return;
+        const lower = clean.toLowerCase();
+        if (lower === 'all' || seen.has(lower)) return;
+        seen.add(lower);
+        out.push(clean);
+    };
+    add('General');
+    for (const name of Array.isArray(state.categories) ? state.categories : []) add(name);
+    for (const contact of state.contacts) add(contact?.category);
+    for (const campaign of state.campaigns) {
+        add(campaign?.category);
+        add(campaign?.filterSettings?.category);
+    }
+    return out.sort((a, b) => a.localeCompare(b));
 }
 
 function pad2(num) {
@@ -222,6 +240,10 @@ function renderCategories() {
     const currentValue = categorySelect.value;
     categorySelect.innerHTML = ['All', ...categories()].map((category) => `<option value="${escapeHtml(category)}">${category === 'All' ? 'All categories' : escapeHtml(category)}</option>`).join('');
     if ([...categorySelect.options].some((option) => option.value === currentValue)) categorySelect.value = currentValue;
+    const contactCatList = document.querySelector('#contact-category-options');
+    if (contactCatList) {
+        contactCatList.innerHTML = categories().map((category) => `<option value="${escapeHtml(category)}"></option>`).join('');
+    }
     updateEligibleCount();
 }
 
@@ -332,7 +354,7 @@ function campaignAttachmentPillInfo(campaign) {
     }
     return {
         pillClass: 'is-not-uploaded',
-        label: 'Not uploaded',
+        label: 'No upload',
         title: status?.reason || 'No file uploaded — click to attach'
     };
 }
@@ -562,6 +584,11 @@ function openContact(contact = null) {
     document.querySelector('#contact-yahoo').value = contact?.yahoo || '';
     document.querySelector('#contact-skype').value = contact?.skype || '';
     document.querySelector('#contact-msn').value = contact?.msn || '';
+    const contactCatList = document.querySelector('#contact-category-options');
+    if (contactCatList) {
+        contactCatList.innerHTML = categories().map((category) => `<option value="${escapeHtml(category)}"></option>`).join('');
+    }
+    document.querySelector('#contact-category').value = contact?.category || (state.activeCategory !== 'All' ? state.activeCategory : 'General');
     document.querySelector('#contact-note').value = contact?.note || '';
 
     const removeBtn = document.querySelector('#gear-remove-contact-btn');
@@ -1912,6 +1939,13 @@ document.querySelector('#contact-form').addEventListener('submit', async (event)
         ? true
         : (existing?.subscribedEnabled ? false : existing?.consent === true);
 
+    const contactCategory = document.querySelector('#contact-category').value.trim() || 'General';
+    if (contactCategory.toLowerCase() === 'all') {
+        showContactFormError('"All" is reserved. Enter a category name such as General, VIP, or Leads.');
+        document.querySelector('#contact-category').focus();
+        return;
+    }
+
     try {
         state.contacts = await api.saveContact({
             id,
@@ -1933,12 +1967,15 @@ document.querySelector('#contact-form').addEventListener('submit', async (event)
             skype: document.querySelector('#contact-skype').value,
             msn: document.querySelector('#contact-msn').value,
             note: document.querySelector('#contact-note').value,
-            category: existing?.category || (state.activeCategory !== 'All' ? state.activeCategory : 'General'),
+            category: contactCategory,
             consent,
             status: existing?.status || 'active',
             customFields: state.contactDraft.customFields,
             conversations: state.contactDraft.conversations
         });
+        if (!state.categories.some((name) => name.toLowerCase() === contactCategory.toLowerCase())) {
+            state.categories = [...state.categories, contactCategory];
+        }
         hideDialog('contact-dialog');
         renderAll();
         showMessage('Contact saved.');
@@ -2208,6 +2245,7 @@ document.querySelector('#import-form').addEventListener('submit', async (event) 
             defaultConsent: document.querySelector('#import-default-consent').checked
         });
         state.contacts = result.contacts;
+        if (Array.isArray(result.categories)) state.categories = result.categories;
         hideDialog('import-dialog');
         renderAll();
         showMessage(`Imported ${result.imported} contact${result.imported === 1 ? '' : 's'}; ${result.invalid} invalid and ${result.duplicates} duplicate row${result.duplicates === 1 ? '' : 's'} skipped.`);
@@ -3073,7 +3111,7 @@ function renderBulkAttachOrderPreview() {
             label = `Keeps existing (${campaign.attachments.length})`;
         } else {
             badgeClass = 'is-bad';
-            label = 'Not uploaded';
+            label = 'No upload';
         }
         return `<div class="bulk-preview-row">
             <span class="bulk-preview-campaign">${idx + 1}. ${escapeHtml(campaign.subject || 'Untitled')}</span>
@@ -4281,11 +4319,111 @@ document.querySelector('#test-smtp').addEventListener('click', async () => {
     }
 });
 
+function renderCategoryManagerList() {
+    const listEl = document.querySelector('#category-manager-list');
+    if (!listEl) return;
+    const allCats = categories();
+    listEl.innerHTML = allCats.map((cat) => {
+        const count = state.contacts.filter((c) => (c.category || 'General') === cat).length;
+        const isDefault = cat.toLowerCase() === 'general';
+        return `<div class="category-mgr-row" data-cat-row="${escapeHtml(cat)}">
+            <input class="um-input" type="text" value="${escapeHtml(cat)}" data-cat-input="${escapeHtml(cat)}" aria-label="Rename category ${escapeHtml(cat)}">
+            <span class="category-mgr-count">${count} contact${count === 1 ? '' : 's'}</span>
+            <button class="compact-action" type="button" data-cat-rename="${escapeHtml(cat)}">Rename</button>
+            <button class="compact-action compact-action-danger" type="button" data-cat-delete="${escapeHtml(cat)}" ${isDefault ? 'disabled title="Default category cannot be deleted"' : `title="Delete ${escapeHtml(cat)} (contacts move to General)"`}>Delete</button>
+        </div>`;
+    }).join('');
+}
+
+function openCategoryManager(focusAddInput = false) {
+    const errEl = document.querySelector('#category-manager-error');
+    errEl.hidden = true;
+    errEl.textContent = '';
+    document.querySelector('#new-category-name').value = '';
+    renderCategoryManagerList();
+    showDialog('category-manager-dialog');
+    if (focusAddInput) document.querySelector('#new-category-name').focus();
+}
+
+document.querySelector('#new-category-btn').addEventListener('click', () => openCategoryManager(true));
+document.querySelector('#manage-categories-btn').addEventListener('click', () => openCategoryManager(false));
+
+document.querySelector('#category-create-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const errEl = document.querySelector('#category-manager-error');
+    errEl.hidden = true;
+    const inputEl = document.querySelector('#new-category-name');
+    const name = inputEl.value.trim();
+    try {
+        const res = await api.createCategory(name);
+        state.categories = res.categories || [];
+        inputEl.value = '';
+        renderCategoryManagerList();
+        renderCategories();
+        showMessage(`Category "${res.created}" created.`);
+    } catch (error) {
+        errEl.textContent = error.message || 'Could not create category.';
+        errEl.hidden = false;
+    }
+});
+
+document.querySelector('#category-manager-list').addEventListener('click', async (event) => {
+    const errEl = document.querySelector('#category-manager-error');
+    errEl.hidden = true;
+    const renameFrom = event.target.closest('[data-cat-rename]')?.dataset.catRename;
+    if (renameFrom !== undefined) {
+        const row = event.target.closest('[data-cat-row]');
+        const nextName = row?.querySelector('input')?.value.trim() || '';
+        if (!nextName || nextName === renameFrom) return;
+        try {
+            const res = await api.renameCategory({ from: renameFrom, to: nextName });
+            state.categories = res.categories || [];
+            state.contacts = res.contacts || state.contacts;
+            state.campaigns = res.campaigns || state.campaigns;
+            if (state.activeCategory.toLowerCase() === renameFrom.toLowerCase()) {
+                state.activeCategory = res.renamedTo || nextName;
+            }
+            renderCategoryManagerList();
+            renderAll();
+            showMessage(`Renamed "${renameFrom}" to "${res.renamedTo}".`);
+        } catch (error) {
+            errEl.textContent = error.message || 'Could not rename category.';
+            errEl.hidden = false;
+        }
+        return;
+    }
+
+    const deleteName = event.target.closest('[data-cat-delete]')?.dataset.catDelete;
+    if (deleteName !== undefined) {
+        const count = state.contacts.filter((c) => (c.category || 'General') === deleteName).length;
+        const msg = count > 0
+            ? `Delete category "${deleteName}"? Its ${count} contact${count === 1 ? '' : 's'} will be moved to "General".`
+            : `Delete category "${deleteName}"?`;
+        if (!window.confirm(msg)) return;
+        try {
+            const res = await api.deleteCategory(deleteName);
+            state.categories = res.categories || [];
+            state.contacts = res.contacts || state.contacts;
+            state.campaigns = res.campaigns || state.campaigns;
+            if (state.activeCategory.toLowerCase() === deleteName.toLowerCase()) {
+                state.activeCategory = 'All';
+            }
+            renderCategoryManagerList();
+            renderAll();
+            showMessage(`Deleted category "${deleteName}".`);
+        } catch (error) {
+            errEl.textContent = error.message || 'Could not delete category.';
+            errEl.hidden = false;
+        }
+    }
+});
+
 document.querySelector('#category-tab').addEventListener('click', () => {
     document.querySelector('#category-tab').classList.add('active');
     document.querySelector('#category-tab').setAttribute('aria-selected', 'true');
     document.querySelector('#sender-tab').classList.remove('active');
     document.querySelector('#sender-tab').setAttribute('aria-selected', 'false');
+    document.querySelector('#sidebar-category-actions').hidden = false;
     elements.categoryList.hidden = false;
     elements.senderPanel.hidden = true;
 });
@@ -4295,6 +4433,7 @@ document.querySelector('#sender-tab').addEventListener('click', () => {
     document.querySelector('#sender-tab').setAttribute('aria-selected', 'true');
     document.querySelector('#category-tab').classList.remove('active');
     document.querySelector('#category-tab').setAttribute('aria-selected', 'false');
+    document.querySelector('#sidebar-category-actions').hidden = true;
     elements.categoryList.hidden = true;
     elements.senderPanel.hidden = false;
 });
@@ -4313,6 +4452,7 @@ api.onCampaignUpdate((updated) => {
 api.loadData().then((data) => {
     state.contacts = data.contacts || [];
     state.campaigns = data.campaigns || [];
+    state.categories = data.categories || [];
     state.settings = data.settings || {};
     state.selectedCampaignId = state.campaigns[0]?.id || null;
     renderAll();

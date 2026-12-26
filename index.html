@@ -115,6 +115,10 @@
                     <button class="sidebar-tab" id="sender-tab" type="button" role="tab" aria-selected="false">Sender
                         email <span class="sender-dot"></span></button>
                 </div>
+                <div id="sidebar-category-actions" class="sidebar-cat-actions">
+                    <button id="new-category-btn" class="sidebar-cat-btn" type="button">+ New category</button>
+                    <button id="manage-categories-btn" class="sidebar-cat-btn sidebar-cat-manage" type="button" title="Create, rename, or delete categories">Manage</button>
+                </div>
                 <section id="category-list" class="category-list" aria-label="Contact categories"></section>
                 <section id="sender-panel" class="sender-panel" hidden>
                     <div class="sender-card">
@@ -368,6 +372,11 @@
                             <label class="um-row">
                                 <span class="um-label">MSN</span>
                                 <input id="contact-msn" class="um-input" type="text">
+                            </label>
+                            <label class="um-row">
+                                <span class="um-label">Category</span>
+                                <input id="contact-category" class="um-input" type="text" list="contact-category-options" placeholder="General" autocomplete="off">
+                                <datalist id="contact-category-options"></datalist>
                             </label>
                             <label class="um-row um-note-row">
                                 <span class="um-label">Note</span>
@@ -1586,6 +1595,29 @@
                 <button class="button-primary" type="submit">Apply Attachments</button>
             </div>
         </form>
+    </dialog>
+
+    <dialog id="category-manager-dialog" class="app-dialog category-manager-dialog">
+        <div class="dialog-header">
+            <div>
+                <p class="dialog-eyebrow">ADDRESS BOOK ORGANIZATION</p>
+                <h2>Manage Categories</h2>
+            </div>
+            <button class="dialog-close" type="button" data-close="category-manager-dialog" aria-label="Close">×</button>
+        </div>
+
+        <form id="category-create-form" class="category-create-row" novalidate>
+            <input id="new-category-name" class="um-input" type="text" maxlength="60" placeholder="New category name (e.g. VIP, Leads, Newsletter)..." autocomplete="off">
+            <button class="button-primary" type="submit">+ Add</button>
+        </form>
+
+        <div id="category-manager-error" class="um-form-error" role="alert" hidden></div>
+
+        <div id="category-manager-list" class="category-mgr-list" aria-label="Saved categories"></div>
+
+        <div class="dialog-actions">
+            <button class="button-primary" type="button" data-close="category-manager-dialog">Done</button>
+        </div>
     </dialog>
 
     <dialog id="dashboard-dialog" class="app-dialog dashboard-dialog">

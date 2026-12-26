@@ -131,7 +131,7 @@ Manage campaign attachments either in the **Compose** modal (`Attach File`) or a
 - **Per-Campaign Files Status Pill**:
   - Every campaign row shows a **Files** pill:
     - **Green (`Uploaded` / `Uploaded (N)`)**: Valid file(s) attached and ready.
-    - **Red (`Not uploaded`)**: No files attached to the campaign.
+    - **Red (`No upload`)**: No files attached to the campaign.
     - **Red (`Rejected`)**: Attachment rejected (unsupported format, oversized, or missing on disk; hover for exact reason).
   - Click any row's pill to open **Bulk Attach** directly for that campaign.
 - **Sequential Attachment Renaming**:

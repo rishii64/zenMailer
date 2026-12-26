@@ -1377,6 +1377,111 @@ function orderSelectedCampaigns(campaigns, selectedIds) {
     return list.filter((c) => c && c.id && wanted.has(c.id));
 }
 
+function mergeCategoryLists(customCategories = [], contacts = [], campaigns = []) {
+    const seen = new Set();
+    const out = [];
+    const add = (raw) => {
+        const clean = String(raw || '').trim();
+        if (!clean) return;
+        const lower = clean.toLowerCase();
+        if (lower === 'all' || seen.has(lower)) return;
+        seen.add(lower);
+        out.push(clean);
+    };
+    add('General');
+    for (const name of Array.isArray(customCategories) ? customCategories : []) add(name);
+    for (const contact of Array.isArray(contacts) ? contacts : []) add(contact?.category);
+    for (const campaign of Array.isArray(campaigns) ? campaigns : []) {
+        add(campaign?.category);
+        add(campaign?.filterSettings?.category);
+    }
+    return out.sort((a, b) => a.localeCompare(b));
+}
+
+function addCategoryName(existingCategories = [], rawName = '') {
+    const clean = String(rawName || '').trim();
+    if (!clean) throw new Error('Enter a category name.');
+    if (clean.toLowerCase() === 'all') throw new Error('"All" is reserved.');
+    const merged = mergeCategoryLists(existingCategories);
+    if (merged.some((name) => name.toLowerCase() === clean.toLowerCase())) {
+        throw new Error(`Category "${clean}" already exists.`);
+    }
+    return mergeCategoryLists([...merged, clean]);
+}
+
+function renameCategoryAcrossData({ categories = [], contacts = [], campaigns = [], from = '', to = '' } = {}) {
+    const fromClean = String(from || '').trim();
+    const toClean = String(to || '').trim();
+    if (!fromClean || fromClean.toLowerCase() === 'all') throw new Error('Select a valid category to rename.');
+    if (!toClean) throw new Error('Enter a new category name.');
+    if (toClean.toLowerCase() === 'all') throw new Error('"All" is reserved.');
+
+    const known = mergeCategoryLists(categories, contacts, campaigns);
+    const fromLower = fromClean.toLowerCase();
+    const toLower = toClean.toLowerCase();
+    if (fromLower !== toLower && known.some((name) => name.toLowerCase() === toLower)) {
+        throw new Error(`Category "${toClean}" already exists.`);
+    }
+
+    const nextCategories = known.map((name) => (name.toLowerCase() === fromLower ? toClean : name));
+    const nextContacts = (Array.isArray(contacts) ? contacts : []).map((contact) => (
+        String(contact?.category || 'General').trim().toLowerCase() === fromLower
+            ? { ...contact, category: toClean }
+            : contact
+    ));
+    const nextCampaigns = (Array.isArray(campaigns) ? campaigns : []).map((campaign) => {
+        if (!campaign) return campaign;
+        const catMatch = String(campaign.category || '').trim().toLowerCase() === fromLower;
+        const filterCatMatch = String(campaign.filterSettings?.category || '').trim().toLowerCase() === fromLower;
+        if (!catMatch && !filterCatMatch) return campaign;
+        return {
+            ...campaign,
+            ...(catMatch ? { category: toClean } : {}),
+            ...(filterCatMatch ? { filterSettings: { ...campaign.filterSettings, category: toClean } } : {})
+        };
+    });
+
+    return {
+        categories: mergeCategoryLists(nextCategories, nextContacts, nextCampaigns),
+        contacts: nextContacts,
+        campaigns: nextCampaigns
+    };
+}
+
+function deleteCategoryAcrossData({ categories = [], contacts = [], campaigns = [], name = '' } = {}) {
+    const clean = String(name || '').trim();
+    const lower = clean.toLowerCase();
+    if (!clean || lower === 'all' || lower === 'general') {
+        throw new Error('Default category "General" cannot be deleted.');
+    }
+
+    const nextContacts = (Array.isArray(contacts) ? contacts : []).map((contact) => (
+        String(contact?.category || '').trim().toLowerCase() === lower
+            ? { ...contact, category: 'General' }
+            : contact
+    ));
+    const nextCampaigns = (Array.isArray(campaigns) ? campaigns : []).map((campaign) => {
+        if (!campaign) return campaign;
+        const catMatch = String(campaign.category || '').trim().toLowerCase() === lower;
+        const filterCatMatch = String(campaign.filterSettings?.category || '').trim().toLowerCase() === lower;
+        if (!catMatch && !filterCatMatch) return campaign;
+        return {
+            ...campaign,
+            ...(catMatch ? { category: 'General' } : {}),
+            ...(filterCatMatch ? { filterSettings: { ...campaign.filterSettings, category: 'General' } } : {})
+        };
+    });
+    const remaining = (Array.isArray(categories) ? categories : []).filter(
+        (entry) => String(entry || '').trim().toLowerCase() !== lower
+    );
+
+    return {
+        categories: mergeCategoryLists(remaining, nextContacts, nextCampaigns),
+        contacts: nextContacts,
+        campaigns: nextCampaigns
+    };
+}
+
 function buildCsvReport(rows, columns) {
     const escapeCell = (value) => {
         const str = String(value ?? '');
@@ -1393,6 +1498,7 @@ module.exports = {
     ALLOWED_ATTACHMENT_EXTENSIONS,
     MAX_ATTACHMENT_FILE_BYTES,
     MAX_TOTAL_ATTACHMENTS_BYTES,
+    addCategoryName,
     applyPersonalizationTags,
     assignBulkAttachmentsToCampaigns,
     buildCampaignBatchQueue,
@@ -1405,12 +1511,14 @@ module.exports = {
     computeAnalyticsSummary,
     computeSmtpUsage,
     consentFromValue,
+    deleteCategoryAcrossData,
     eligibleRecipients,
     filterRecipients,
     formatSequentialAttachmentName,
     isCampaignEligible,
     mapDynamicCampaignData,
     mapRowsToContacts,
+    mergeCategoryLists,
     moveCampaignInOrder,
     nextSenderName,
     normalizeCampaignSendingMode,
@@ -1418,6 +1526,7 @@ module.exports = {
     orderSelectedCampaigns,
     parseContactsCsv,
     parseSenderNamesText,
+    renameCategoryAcrossData,
     reorderCampaigns,
     resolveProfileSenderNames,
     resolveSenderNameForSend,

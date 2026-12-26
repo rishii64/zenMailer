@@ -1,0 +1,6 @@
+Email	First Name	Last Name	Phone	Company	City	Category	Consent	Note
+maya.iyer@example.com	Maya	Iyer	+91-9810011001	Nova Systems	Mumbai	VIP	yes	Tab-delimited VIP contact
+arjun.patel@example.com	Arjun	Patel	+91-9822022002	Crest Digital	Ahmedabad	Clients	yes	Interested in product demo
+diya.kulkarni@example.com	Diya	Kulkarni	+91-9833033003	Pulse Analytics	Pune	Newsletter	yes	Monthly digest subscriber
+siddharth.rao@example.com	Siddharth	Rao	+91-9844044004	Orbit Logistics	Bengaluru	General	no	No marketing consent yet
+tara.bhat@example.com	Tara	Bhat	+91-9855055005	Silverline Health	Jaipur	VIP	yes	Key account stakeholder

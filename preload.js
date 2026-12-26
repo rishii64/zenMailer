@@ -2,6 +2,9 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('zenMailer', {
     loadData: () => ipcRenderer.invoke('app:load-data'),
+    createCategory: (name) => ipcRenderer.invoke('categories:create', name),
+    renameCategory: (payload) => ipcRenderer.invoke('categories:rename', payload),
+    deleteCategory: (name) => ipcRenderer.invoke('categories:delete', name),
     saveContact: (contact) => ipcRenderer.invoke('contacts:save', contact),
     deleteContact: (id) => ipcRenderer.invoke('contacts:delete', id),
     setAllContactsConsent: (consent) => ipcRenderer.invoke('contacts:set-all-consent', consent),

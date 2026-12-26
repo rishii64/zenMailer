@@ -5,6 +5,7 @@ const http = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {
+    addCategoryName,
     applyPersonalizationTags,
     assignBulkAttachmentsToCampaigns,
     buildCampaignBatchQueue,
@@ -15,16 +16,19 @@ const {
     classifyDeliveryFailure,
     computeAnalyticsSummary,
     computeSmtpUsage,
+    deleteCategoryAcrossData,
     eligibleRecipients,
     filterRecipients,
     mapDynamicCampaignData,
     mapRowsToContacts,
+    mergeCategoryLists,
     nextSenderName,
     normalizeCampaignSendingMode,
     normalizeDeliveryMode,
     orderSelectedCampaigns,
     parseContactsCsv,
     parseSenderNamesText,
+    renameCategoryAcrossData,
     reorderCampaigns,
     resolveProfileSenderNames,
     resolveSenderNameForSend,
@@ -36,7 +40,7 @@ const { buildXlsxBuffer, decodeTextBuffer, parseDelimitedText, parseDocxBuffer, 
 
 let mainWindow;
 let storePath;
-let store = { contacts: [], campaigns: [], settings: {}, deliveryLogs: [] };
+let store = { contacts: [], campaigns: [], settings: {}, deliveryLogs: [], categories: [] };
 let activeCampaign = null;
 let trackingServer = null;
 let trackingServerPort = 0;
@@ -914,12 +918,63 @@ async function validateCampaignAttachmentsOnDisk(attachments = []) {
     return validateAttachments(checked);
 }
 
+function allKnownCategories() {
+    return mergeCategoryLists(store.categories, store.contacts, store.campaigns);
+}
+
 function registerIpcHandlers() {
     ipcMain.handle('app:load-data', () => ({
         contacts: store.contacts,
         campaigns: store.campaigns,
-        settings: publicSettings()
+        settings: publicSettings(),
+        categories: allKnownCategories()
     }));
+
+    ipcMain.handle('categories:create', async (_event, name) => {
+        store.categories = addCategoryName(allKnownCategories(), name);
+        await persistStore();
+        return { categories: allKnownCategories(), created: String(name || '').trim() };
+    });
+
+    ipcMain.handle('categories:rename', async (_event, payload = {}) => {
+        if (activeCampaign) throw new Error('Stop the running campaign before renaming categories.');
+        const res = renameCategoryAcrossData({
+            categories: allKnownCategories(),
+            contacts: store.contacts,
+            campaigns: store.campaigns,
+            from: payload.from,
+            to: payload.to
+        });
+        store.categories = res.categories;
+        store.contacts = res.contacts;
+        store.campaigns = res.campaigns;
+        await persistStore();
+        return {
+            categories: allKnownCategories(),
+            contacts: store.contacts,
+            campaigns: store.campaigns,
+            renamedTo: String(payload.to || '').trim()
+        };
+    });
+
+    ipcMain.handle('categories:delete', async (_event, name) => {
+        if (activeCampaign) throw new Error('Stop the running campaign before deleting categories.');
+        const res = deleteCategoryAcrossData({
+            categories: allKnownCategories(),
+            contacts: store.contacts,
+            campaigns: store.campaigns,
+            name
+        });
+        store.categories = res.categories;
+        store.contacts = res.contacts;
+        store.campaigns = res.campaigns;
+        await persistStore();
+        return {
+            categories: allKnownCategories(),
+            contacts: store.contacts,
+            campaigns: store.campaigns
+        };
+    });
 
     ipcMain.handle('contacts:save', async (_event, input) => {
         const existingIndex = input?.id
@@ -931,6 +986,7 @@ function registerIpcHandlers() {
         if (duplicate) throw new Error('A contact with this email already exists.');
         if (existingIndex < 0) store.contacts.unshift(contact);
         else store.contacts[existingIndex] = contact;
+        store.categories = mergeCategoryLists([...(store.categories || []), contact.category], store.contacts, store.campaigns);
         await persistStore();
         return store.contacts;
     });
@@ -975,12 +1031,14 @@ function registerIpcHandlers() {
         const contacts = parsed.contacts.filter((contact) => !existingEmails.has(contact.email))
             .map((contact) => normalizedContact(contact));
         store.contacts = [...contacts, ...store.contacts];
+        store.categories = allKnownCategories();
         await persistStore();
         return {
             ...parsed,
             duplicates: parsed.duplicates + parsed.contacts.length - contacts.length,
             imported: contacts.length,
-            contacts: store.contacts
+            contacts: store.contacts,
+            categories: allKnownCategories()
         };
     });
 
@@ -1065,12 +1123,14 @@ function registerIpcHandlers() {
             .filter((contact) => !existingEmails.has(contact.email))
             .map((contact) => normalizedContact(contact));
         store.contacts = [...contacts, ...store.contacts];
+        store.categories = allKnownCategories();
         await persistStore();
         return {
             invalid: parsed.invalid,
             duplicates: parsed.duplicates + parsed.contacts.length - contacts.length,
             imported: contacts.length,
-            contacts: store.contacts
+            contacts: store.contacts,
+            categories: allKnownCategories()
         };
     });
 
@@ -1854,6 +1914,7 @@ app.whenReady().then(async () => {
         const saved = JSON.parse(await fs.readFile(storePath, 'utf8'));
         store = { ...store, ...saved };
         if (!Array.isArray(store.deliveryLogs)) store.deliveryLogs = [];
+        if (!Array.isArray(store.categories)) store.categories = [];
     } catch (error) {
         if (error.code !== 'ENOENT') console.error('Could not read local app data:', error);
     }

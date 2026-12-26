@@ -1,0 +1,8 @@
+Email,First Name,Last Name,Phone,Company,City,Address,Website,Category,Consent,Status,Note
+aarav.sharma@example.com,Aarav,Sharma,+91-9820112233,Acme Corp,Mumbai,"101 Marine Drive",https://acme.example.com,VIP,yes,active,"Priority enterprise contact"
+priya.nair@example.com,Priya,Nair,+91-9845001122,Northstar Labs,Bengaluru,"42 MG Road",https://northstar.example.com,Clients,yes,active,"Requested quarterly updates"
+rohan.mehta@example.com,Rohan,Mehta,+91-9811223344,Zenith Media,Delhi,"18 Connaught Place",https://zenith.example.com,Newsletter,yes,active,"Subscribed via webinar"
+neha.kapoor@example.com,Neha,Kapoor,+91-9765432100,BrightWave,Pune,"7 FC Road",https://brightwave.example.com,Clients,yes,active,"Annual plan renewal"
+kabir.verma@example.com,Kabir,Verma,+91-9900112233,Skyline Retail,Hyderabad,"88 Jubilee Hills",https://skyline.example.com,General,no,active,"Pending explicit opt-in"
+ananya.sen@example.com,Ananya,Sen,+91-9830011223,Aurora Tech,Kolkata,"14 Park Street",https://aurora.example.com,VIP,yes,active,"Executive sponsor"
+vikram.das@example.com,Vikram,Das,+91-9880445566,GreenLeaf Foods,Chennai,"25 Anna Salai",https://greenleaf.example.com,Newsletter,no,unsubscribed,"Opted out earlier"

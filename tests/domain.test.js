@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+    addCategoryName,
     applyPersonalizationTags,
     assignBulkAttachmentsToCampaigns,
     buildCampaignBatchQueue,
@@ -11,15 +12,18 @@ const {
     classifyDeliveryFailure,
     computeAnalyticsSummary,
     computeSmtpUsage,
+    deleteCategoryAcrossData,
     eligibleRecipients,
     filterRecipients,
     formatSequentialAttachmentName,
     mapDynamicCampaignData,
+    mergeCategoryLists,
     moveCampaignInOrder,
     nextSenderName,
     orderSelectedCampaigns,
     parseContactsCsv,
     parseSenderNamesText,
+    renameCategoryAcrossData,
     reorderCampaigns,
     resolveSenderNameForSend,
     sendSequentially,
@@ -601,4 +605,46 @@ test('assignBulkAttachmentsToCampaigns assigns one file per campaign in order an
     assert.equal(validAll[0].attachmentStatus.state, 'uploaded');
     assert.deepEqual(validAll[0].attachments.map((a) => a.filename), ['doc1.pdf', 'sheet3.xlsx']);
     assert.deepEqual(validAll[1].attachments.map((a) => a.filename), ['doc1.pdf', 'sheet3.xlsx']);
+});
+
+test('category creation, merging, renaming, and deletion keep contacts and campaigns synchronized', () => {
+    const baseCats = mergeCategoryLists(['VIP'], [{ category: 'Clients' }], [{ category: 'All' }]);
+    assert.deepEqual(baseCats, ['Clients', 'General', 'VIP']);
+
+    const added = addCategoryName(baseCats, 'Newsletter');
+    assert.deepEqual(added, ['Clients', 'General', 'Newsletter', 'VIP']);
+    assert.throws(() => addCategoryName(added, 'vip'), /already exists/i);
+    assert.throws(() => addCategoryName(added, 'All'), /reserved/i);
+
+    const contacts = [
+        { id: '1', email: 'a@x.com', category: 'VIP' },
+        { id: '2', email: 'b@x.com', category: 'Clients' }
+    ];
+    const campaigns = [
+        { id: 'c1', category: 'VIP', filterSettings: { category: 'VIP' } }
+    ];
+
+    const renamed = renameCategoryAcrossData({
+        categories: added,
+        contacts,
+        campaigns,
+        from: 'VIP',
+        to: 'Enterprise'
+    });
+    assert.equal(renamed.contacts[0].category, 'Enterprise');
+    assert.equal(renamed.campaigns[0].category, 'Enterprise');
+    assert.equal(renamed.campaigns[0].filterSettings.category, 'Enterprise');
+    assert.ok(renamed.categories.includes('Enterprise'));
+    assert.ok(!renamed.categories.includes('VIP'));
+
+    const deleted = deleteCategoryAcrossData({
+        categories: renamed.categories,
+        contacts: renamed.contacts,
+        campaigns: renamed.campaigns,
+        name: 'Enterprise'
+    });
+    assert.equal(deleted.contacts[0].category, 'General');
+    assert.equal(deleted.campaigns[0].category, 'General');
+    assert.ok(!deleted.categories.includes('Enterprise'));
+    assert.throws(() => deleteCategoryAcrossData({ categories: deleted.categories, name: 'General' }), /cannot be deleted/i);
 });
