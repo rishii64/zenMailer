@@ -6,13 +6,15 @@
   "scripts": {
     "start": "electron .",
     "dev": "nodemon --watch main.js --watch preload.js --watch renderer.js --watch domain.js --exec \"electron .\"",
-    "test": "node --test"
+    "test": "node --test",
+    "dist": "electron-builder --win"
   },
   "keywords": [],
   "license": "ISC",
   "type": "commonjs",
   "devDependencies": {
     "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
     "nodemon": "^3.1.14"
   },
   "overrides": {
@@ -23,5 +25,32 @@
   "dependencies": {
     "nodemailer": "^10.6.7",
     "npm": "^12.2.3"
+  },
+  "build": {
+    "appId": "com.zenmailer.desktop",
+    "productName": "ZenMailer",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer.js",
+      "domain.js",
+      "importers.js",
+      "index.html",
+      "styles.css",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
   }
 }
