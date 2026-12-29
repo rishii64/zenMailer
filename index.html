@@ -912,7 +912,8 @@
                             <select id="setting-auto-config" class="um-input">
                                 <option value="free">Free SMTP (Gmail, Yahoo, Hotmail)</option>
                                 <option value="custom">Custom SMTP</option>
-                                <option value="all">All Enabled SMTPs (Free + Custom)</option>
+                                <option value="gmail-oauth">Gmail OAuth2 (API / Nodemailer OAuth2)</option>
+                                <option value="all">All Enabled Senders (SMTP + Gmail OAuth2)</option>
                             </select>
                         </label>
                         <label class="settings-kv-row">
@@ -982,10 +983,11 @@
                                 <span id="smtp-mode-caption" class="smtp-mode-caption">Free SMTP presets: Gmail, Yahoo &amp; Hotmail</span>
                             </div>
                             <div class="smtp-add-controls">
-                                <select id="setting-add-provider" class="compose-tb-select" aria-label="Choose SMTP provider to add">
+                                <select id="setting-add-provider" class="compose-tb-select" aria-label="Choose sender provider to add">
                                     <option value="gmail">Gmail</option>
                                     <option value="yahoo">Yahoo</option>
                                     <option value="hotmail">Hotmail</option>
+                                    <option value="gmail-oauth">Gmail OAuth2 (API / OAuth2)</option>
                                     <option value="custom">Custom SMTP</option>
                                 </select>
                                 <button id="setting-add-custom-btn" class="compact-action" type="button">+ Add Sender</button>
@@ -1026,33 +1028,58 @@
                                     <input id="setting-email" type="email" autocomplete="email"
                                         placeholder="you@example.com">
                                 </label>
-                                <label class="field">
-                                    SMTP host
-                                    <input id="setting-host" type="text" placeholder="smtp.example.com">
-                                </label>
-                                <div class="smtp-port-sec-row">
+                                <div id="setting-smtp-only-fields" class="smtp-only-subgrid">
                                     <label class="field">
-                                        Port
-                                        <input id="setting-port" type="number" min="1" max="65535" value="587">
+                                        SMTP host
+                                        <input id="setting-host" type="text" placeholder="smtp.example.com">
+                                    </label>
+                                    <div class="smtp-port-sec-row">
+                                        <label class="field">
+                                            Port
+                                            <input id="setting-port" type="number" min="1" max="65535" value="587">
+                                        </label>
+                                        <label class="field">
+                                            Security
+                                            <select id="setting-secure">
+                                                <option value="false">STARTTLS (587)</option>
+                                                <option value="true">SSL / TLS (465)</option>
+                                            </select>
+                                        </label>
+                                    </div>
+                                    <label class="field">
+                                        SMTP username
+                                        <input id="setting-username" type="text" autocomplete="username"
+                                            placeholder="you@example.com">
                                     </label>
                                     <label class="field">
-                                        Security
-                                        <select id="setting-secure">
-                                            <option value="false">STARTTLS (587)</option>
-                                            <option value="true">SSL / TLS (465)</option>
-                                        </select>
+                                        SMTP password
+                                        <input id="setting-password" type="password" autocomplete="new-password"
+                                            placeholder="App password or SMTP secret">
                                     </label>
                                 </div>
-                                <label class="field">
-                                    SMTP username
-                                    <input id="setting-username" type="text" autocomplete="username"
-                                        placeholder="you@example.com">
-                                </label>
-                                <label class="field">
-                                    SMTP password
-                                    <input id="setting-password" type="password" autocomplete="new-password"
-                                        placeholder="App password or SMTP secret">
-                                </label>
+                                <div id="setting-oauth-fields" class="oauth-fields-panel field-wide" hidden>
+                                    <label class="field field-wide">
+                                        Sending method
+                                        <select id="setting-oauth-transport" class="um-input">
+                                            <option value="gmail-api">Gmail REST API (HTTPS)</option>
+                                            <option value="nodemailer-oauth2">Nodemailer OAuth2 (SMTP XOAUTH2)</option>
+                                        </select>
+                                    </label>
+                                    <div class="oauth-action-row">
+                                        <div class="oauth-action-info">
+                                            <strong>1. Upload Mail API Config (.json)</strong>
+                                            <span id="setting-oauth-config-status" class="oauth-status-text">No OAuth2 JSON uploaded</span>
+                                        </div>
+                                        <button id="setting-oauth-upload-btn" class="compact-action" type="button">Upload Config (.json)</button>
+                                    </div>
+                                    <div class="oauth-action-row">
+                                        <div class="oauth-action-info">
+                                            <strong>2. Authorize Google Account</strong>
+                                            <span id="setting-oauth-auth-status" class="oauth-status-text">Not authorized</span>
+                                        </div>
+                                        <button id="setting-oauth-authorize-btn" class="compact-action compact-action-emerald" type="button">Authorize Google</button>
+                                    </div>
+                                </div>
                                 <label class="field">
                                     Hourly limit (0 = unlimited)
                                     <input id="setting-smtp-hourly-limit" type="number" min="0" value="0">

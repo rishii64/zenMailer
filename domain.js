@@ -671,7 +671,9 @@ function computeSmtpUsage(profile = {}, logs = [], nowMs = Date.now()) {
     const dailyLimit = Math.max(0, Math.floor(Number(profile.dailyLimit) || 0));
     const hourlyReached = hourlyLimit > 0 && hourlySent >= hourlyLimit;
     const dailyReached = dailyLimit > 0 && dailySent >= dailyLimit;
-    const hasCreds = Boolean(profile.host && profile.email && (profile.hasPassword || profile.passwordEncrypted || profile.password));
+    const hasCreds = profile.kind === 'gmail-oauth'
+        ? Boolean(profile.email && profile.oauthClientId && (profile.hasOAuthToken || profile.oauthRefreshTokenEncrypted))
+        : Boolean(profile.host && profile.email && (profile.hasPassword || profile.passwordEncrypted || profile.password));
 
     let statusText = 'Ready';
     if (profile.disabled) statusText = 'Auto-disabled';
@@ -1482,6 +1484,38 @@ function deleteCategoryAcrossData({ categories = [], contacts = [], campaigns = 
     };
 }
 
+function parseGoogleOAuthConfig(rawInput) {
+    let parsed;
+    if (typeof rawInput === 'string') {
+        try {
+            parsed = JSON.parse(rawInput);
+        } catch (_err) {
+            throw new Error('The selected file is not valid JSON.');
+        }
+    } else if (rawInput && typeof rawInput === 'object') {
+        parsed = rawInput;
+    } else {
+        throw new Error('Provide a valid Google OAuth2 client credentials JSON file.');
+    }
+
+    const section = parsed?.installed || parsed?.web || parsed;
+    const clientId = String(section?.client_id || section?.clientId || '').trim();
+    const clientSecret = String(section?.client_secret || section?.clientSecret || '').trim();
+    if (!clientId || !clientSecret) {
+        throw new Error('Invalid Google OAuth config: missing "client_id" or "client_secret" under "installed" or "web".');
+    }
+
+    return {
+        clientType: parsed?.installed ? 'installed' : (parsed?.web ? 'web' : 'installed'),
+        projectId: String(section?.project_id || section?.projectId || '').trim(),
+        clientId,
+        clientSecret,
+        authUri: String(section?.auth_uri || section?.authUri || 'https://accounts.google.com/o/oauth2/auth').trim(),
+        tokenUri: String(section?.token_uri || section?.tokenUri || 'https://oauth2.googleapis.com/token').trim(),
+        redirectUris: Array.isArray(section?.redirect_uris) ? section.redirect_uris.map((u) => String(u || '').trim()).filter(Boolean) : ['http://localhost']
+    };
+}
+
 function buildCsvReport(rows, columns) {
     const escapeCell = (value) => {
         const str = String(value ?? '');
@@ -1525,6 +1559,7 @@ module.exports = {
     normalizeDeliveryMode,
     orderSelectedCampaigns,
     parseContactsCsv,
+    parseGoogleOAuthConfig,
     parseSenderNamesText,
     renameCategoryAcrossData,
     reorderCampaigns,

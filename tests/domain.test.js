@@ -22,6 +22,7 @@ const {
     nextSenderName,
     orderSelectedCampaigns,
     parseContactsCsv,
+    parseGoogleOAuthConfig,
     parseSenderNamesText,
     renameCategoryAcrossData,
     reorderCampaigns,
@@ -647,4 +648,57 @@ test('category creation, merging, renaming, and deletion keep contacts and campa
     assert.equal(deleted.campaigns[0].category, 'General');
     assert.ok(!deleted.categories.includes('Enterprise'));
     assert.throws(() => deleteCategoryAcrossData({ categories: deleted.categories, name: 'General' }), /cannot be deleted/i);
+});
+
+test('parseGoogleOAuthConfig and computeSmtpUsage support Gmail OAuth2 installed/web configs', async () => {
+    const installedJson = JSON.stringify({
+        installed: {
+            client_id: '123456-abc.apps.googleusercontent.com',
+            project_id: 'test-project-1',
+            auth_uri: 'https://accounts.google.com/o/oauth2/auth',
+            token_uri: 'https://oauth2.googleapis.com/token',
+            client_secret: 'secret-xyz',
+            redirect_uris: ['http://localhost']
+        }
+    });
+    const parsed = parseGoogleOAuthConfig(installedJson);
+    assert.equal(parsed.clientType, 'installed');
+    assert.equal(parsed.clientId, '123456-abc.apps.googleusercontent.com');
+    assert.equal(parsed.clientSecret, 'secret-xyz');
+    assert.equal(parsed.projectId, 'test-project-1');
+    assert.deepEqual(parsed.redirectUris, ['http://localhost']);
+
+    assert.throws(() => parseGoogleOAuthConfig('not-json'), /valid JSON/i);
+    assert.throws(() => parseGoogleOAuthConfig('{"installed":{}}'), /missing/i);
+
+    const unauthUsage = computeSmtpUsage({
+        id: 'g1',
+        kind: 'gmail-oauth',
+        email: 'user@gmail.com',
+        oauthClientId: parsed.clientId,
+        hasOAuthToken: false
+    }, []);
+    assert.equal(unauthUsage.statusText, 'Needs credentials');
+
+    const readyUsage = computeSmtpUsage({
+        id: 'g1',
+        kind: 'gmail-oauth',
+        email: 'user@gmail.com',
+        oauthClientId: parsed.clientId,
+        hasOAuthToken: true
+    }, []);
+    assert.equal(readyUsage.statusText, 'Ready');
+
+    const MailComposer = require('nodemailer/lib/mail-composer');
+    const rawMime = await new MailComposer({
+        from: { name: 'Sender', address: 'user@gmail.com' },
+        to: 'to@example.com',
+        subject: 'OAuth Test',
+        text: 'Hello',
+        html: '<p>Hello</p>',
+        attachments: [{ filename: 'test_2.pdf', content: Buffer.from('%PDF-1.4') }]
+    }).compile().build();
+    const mimeStr = rawMime.toString('utf8');
+    assert.match(mimeStr, /Subject: OAuth Test/);
+    assert.match(mimeStr, /filename=test_2\.pdf|filename="test_2\.pdf"/);
 });

@@ -1,5 +1,6 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell } = require('electron');
 const nodemailer = require('nodemailer');
+const MailComposer = require('nodemailer/lib/mail-composer');
 const crypto = require('node:crypto');
 const http = require('node:http');
 const fs = require('node:fs/promises');
@@ -27,6 +28,7 @@ const {
     normalizeDeliveryMode,
     orderSelectedCampaigns,
     parseContactsCsv,
+    parseGoogleOAuthConfig,
     parseSenderNamesText,
     renameCategoryAcrossData,
     reorderCampaigns,
@@ -45,6 +47,7 @@ let activeCampaign = null;
 let trackingServer = null;
 let trackingServerPort = 0;
 let globalSenderNameCursor = 0;
+const pendingOAuthSecrets = new Map();
 const TRACKING_PIXEL_GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
 
 async function persistStore() {
@@ -205,7 +208,44 @@ function ensureNormalizedSettings(raw = {}) {
             };
         });
 
-    let autoConfig = ['free', 'custom', 'all'].includes(raw.autoConfig) ? raw.autoConfig : 'free';
+    const gmailOAuthProfiles = existingProfiles
+        .filter((p) => p && p.kind === 'gmail-oauth')
+        .map((p) => {
+            const senderNames = Array.isArray(p.senderNames)
+                ? parseSenderNamesText(p.senderNames.join('\n'))
+                : parseSenderNamesText(p.senderNames);
+            return {
+                id: String(p.id || `gmail-oauth-${crypto.randomUUID()}`),
+                provider: 'gmail-oauth',
+                kind: 'gmail-oauth',
+                label: String(p.label || p.oauthAuthorizedEmail || p.email || 'Gmail OAuth2').trim(),
+                senderName: String(p.senderName || '').trim(),
+                senderNames,
+                rotateSenderNames: p.rotateSenderNames !== false,
+                hourlyLimit: Math.max(0, Math.floor(Number(p.hourlyLimit) || 0)),
+                dailyLimit: Math.max(0, Math.floor(Number(p.dailyLimit) || 0)),
+                email: String(p.email || p.oauthAuthorizedEmail || '').trim(),
+                host: 'smtp.gmail.com',
+                port: 465,
+                secure: true,
+                username: String(p.username || p.email || p.oauthAuthorizedEmail || '').trim(),
+                passwordEncrypted: String(p.passwordEncrypted || ''),
+                oauthTransport: p.oauthTransport === 'nodemailer-oauth2' ? 'nodemailer-oauth2' : 'gmail-api',
+                oauthProjectId: String(p.oauthProjectId || '').trim(),
+                oauthClientId: String(p.oauthClientId || '').trim(),
+                oauthAuthUri: String(p.oauthAuthUri || 'https://accounts.google.com/o/oauth2/auth').trim(),
+                oauthTokenUri: String(p.oauthTokenUri || 'https://oauth2.googleapis.com/token').trim(),
+                oauthRedirectUris: Array.isArray(p.oauthRedirectUris) ? p.oauthRedirectUris : ['http://localhost'],
+                oauthClientSecretEncrypted: String(p.oauthClientSecretEncrypted || ''),
+                oauthRefreshTokenEncrypted: String(p.oauthRefreshTokenEncrypted || ''),
+                oauthAuthorizedEmail: String(p.oauthAuthorizedEmail || '').trim(),
+                oauthAuthorizedAt: String(p.oauthAuthorizedAt || '').trim(),
+                enabled: p.enabled !== false,
+                disabled: p.disabled === true
+            };
+        });
+
+    let autoConfig = ['free', 'custom', 'gmail-oauth', 'all'].includes(raw.autoConfig) ? raw.autoConfig : 'free';
     let activeProfileId = String(raw.activeProfileId || '');
 
     // Migrate legacy single-SMTP settings if no profile has credentials yet
@@ -248,7 +288,7 @@ function ensureNormalizedSettings(raw = {}) {
         }
     }
 
-    const allProfiles = [...freeProfiles, ...extraFreeProfiles, ...customProfiles];
+    const allProfiles = [...freeProfiles, ...extraFreeProfiles, ...customProfiles, ...gmailOAuthProfiles];
     if (!allProfiles.some((p) => p.id === activeProfileId)) {
         activeProfileId = allProfiles.find((p) => (autoConfig === 'all' || p.kind === autoConfig) && p.email)?.id
             || allProfiles.find((p) => (autoConfig === 'all' || p.kind === autoConfig))?.id
@@ -314,11 +354,17 @@ function publicSettings() {
         ...rest,
         password: '',
         trackingServerUrl: trackingServerPort ? `http://127.0.0.1:${trackingServerPort}` : '',
-        smtpProfiles: smtpProfiles.map(({ passwordEncrypted: profilePwd, ...profile }) => ({
+        smtpProfiles: smtpProfiles.map(({ passwordEncrypted: profilePwd, oauthClientSecretEncrypted, oauthRefreshTokenEncrypted, ...profile }) => ({
             ...profile,
             password: '',
             hasPassword: Boolean(profilePwd),
-            usage: computeSmtpUsage({ ...profile, hasPassword: Boolean(profilePwd) }, logs)
+            hasOAuthConfig: Boolean(profile.oauthClientId && oauthClientSecretEncrypted),
+            hasOAuthToken: Boolean(oauthRefreshTokenEncrypted),
+            usage: computeSmtpUsage({
+                ...profile,
+                hasPassword: Boolean(profilePwd),
+                hasOAuthToken: Boolean(oauthRefreshTokenEncrypted)
+            }, logs)
         }))
     };
 }
@@ -420,31 +466,177 @@ function smtpOptions(settings, password) {
     };
 }
 
+async function refreshGoogleAccessToken({ clientId, clientSecret, refreshToken, tokenUri }) {
+    const endpoint = String(tokenUri || 'https://oauth2.googleapis.com/token').trim();
+    const body = new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        refresh_token: refreshToken,
+        grant_type: 'refresh_token'
+    });
+    const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.access_token) {
+        const err = new Error(`Google OAuth2 token refresh failed (${res.status}): ${data.error_description || data.error || res.statusText}`);
+        err.responseCode = res.status;
+        throw err;
+    }
+    return {
+        accessToken: data.access_token,
+        expiresAt: Date.now() + Math.max(60, Number(data.expires_in) || 3600) * 1000
+    };
+}
+
+function createGmailApiTransport(profile, { clientId, clientSecret, refreshToken, tokenUri }) {
+    let cachedToken = null;
+    let cachedExpiresAt = 0;
+
+    async function getAccessToken(forceRefresh = false) {
+        if (!forceRefresh && cachedToken && Date.now() < cachedExpiresAt - 60000) {
+            return cachedToken;
+        }
+        const refreshed = await refreshGoogleAccessToken({ clientId, clientSecret, refreshToken, tokenUri });
+        cachedToken = refreshed.accessToken;
+        cachedExpiresAt = refreshed.expiresAt;
+        return cachedToken;
+    }
+
+    async function authorizedFetch(url, options = {}) {
+        let token = await getAccessToken(false);
+        let res = await fetch(url, {
+            ...options,
+            headers: { ...(options.headers || {}), Authorization: `Bearer ${token}` }
+        });
+        if (res.status === 401) {
+            token = await getAccessToken(true);
+            res = await fetch(url, {
+                ...options,
+                headers: { ...(options.headers || {}), Authorization: `Bearer ${token}` }
+            });
+        }
+        return res;
+    }
+
+    return {
+        async verify() {
+            const res = await authorizedFetch('https://gmail.googleapis.com/gmail/v1/users/me/profile');
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const err = new Error(`Gmail REST API verify failed (${res.status}): ${data?.error?.message || res.statusText}`);
+                err.responseCode = res.status;
+                throw err;
+            }
+            return { emailAddress: data.emailAddress || profile.email };
+        },
+        async sendMail(mail) {
+            const rawBuffer = await new MailComposer(mail).compile().build();
+            const raw = rawBuffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+            const res = await authorizedFetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ raw })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const err = new Error(`Gmail REST API send failed (${res.status}): ${data?.error?.message || res.statusText}`);
+                err.responseCode = res.status;
+                throw err;
+            }
+            return data;
+        },
+        close() {}
+    };
+}
+
+async function createNodemailerOAuth2Transport(profile, { clientId, clientSecret, refreshToken, tokenUri }) {
+    const initial = await refreshGoogleAccessToken({ clientId, clientSecret, refreshToken, tokenUri });
+    return nodemailer.createTransport({
+        service: 'gmail',
+        auth: {
+            type: 'OAuth2',
+            user: profile.email,
+            clientId,
+            clientSecret,
+            refreshToken,
+            accessToken: initial.accessToken,
+            expires: initial.expiresAt,
+            accessUrl: String(tokenUri || 'https://oauth2.googleapis.com/token').trim()
+        }
+    });
+}
+
+async function createProfileTransport(profile, creds = {}) {
+    if (profile.kind === 'gmail-oauth') {
+        const oauthCreds = {
+            clientId: profile.oauthClientId,
+            clientSecret: creds.clientSecret,
+            refreshToken: creds.refreshToken,
+            tokenUri: profile.oauthTokenUri
+        };
+        if (profile.oauthTransport === 'nodemailer-oauth2') {
+            return createNodemailerOAuth2Transport(profile, oauthCreds);
+        }
+        return createGmailApiTransport(profile, oauthCreds);
+    }
+    return nodemailer.createTransport(smtpOptions(profile, creds.password));
+}
+
+function isProfileConfiguredForSend(profile) {
+    if (!profile || profile.enabled === false || profile.disabled === true) return false;
+    if (profile.kind === 'gmail-oauth') {
+        return Boolean(
+            profile.email
+            && profile.oauthClientId
+            && profile.oauthClientSecretEncrypted
+            && profile.oauthRefreshTokenEncrypted
+        );
+    }
+    return Boolean(
+        profile.host
+        && profile.email
+        && (profile.username || profile.email)
+        && profile.passwordEncrypted
+    );
+}
+
 async function resolveSendingTransporters(settings, senderConfig = null) {
     const normalized = ensureNormalizedSettings(settings);
     const requestedProfileId = String(senderConfig?.profileId || '').trim();
     const useSpecificProfile = requestedProfileId && requestedProfileId !== 'auto';
     const matching = normalized.smtpProfiles.filter((profile) =>
         (useSpecificProfile ? profile.id === requestedProfileId : (normalized.autoConfig === 'all' || profile.kind === normalized.autoConfig))
-        && profile.enabled !== false
-        && profile.disabled !== true
-        && profile.host
-        && profile.email
-        && (profile.username || profile.email)
-        && profile.passwordEncrypted
+        && isProfileConfiguredForSend(profile)
     );
 
     const logs = Array.isArray(store.deliveryLogs) ? store.deliveryLogs : [];
     const resolved = [];
     for (const profile of matching) {
-        const usage = computeSmtpUsage({ ...profile, hasPassword: true }, logs);
+        const usage = computeSmtpUsage({
+            ...profile,
+            hasPassword: Boolean(profile.passwordEncrypted),
+            hasOAuthToken: Boolean(profile.oauthRefreshTokenEncrypted)
+        }, logs);
         if (usage.limitReached) continue;
-        const password = await decryptPassword(profile.passwordEncrypted);
-        if (!password) continue;
-        resolved.push({
-            profile,
-            transporter: nodemailer.createTransport(smtpOptions(profile, password))
-        });
+        if (profile.kind === 'gmail-oauth') {
+            const clientSecret = await decryptPassword(profile.oauthClientSecretEncrypted);
+            const refreshToken = await decryptPassword(profile.oauthRefreshTokenEncrypted);
+            if (!clientSecret || !refreshToken) continue;
+            resolved.push({
+                profile,
+                transporter: await createProfileTransport(profile, { clientSecret, refreshToken })
+            });
+        } else {
+            const password = await decryptPassword(profile.passwordEncrypted);
+            if (!password) continue;
+            resolved.push({
+                profile,
+                transporter: await createProfileTransport(profile, { password })
+            });
+        }
     }
 
     if (resolved.length === 0 && matching.length === 0 && !useSpecificProfile) {
@@ -469,17 +661,23 @@ async function resolveSendingTransporters(settings, senderConfig = null) {
 
     if (resolved.length === 0) {
         const anyConfiguredButLimited = matching.length > 0 && matching.every((profile) =>
-            computeSmtpUsage({ ...profile, hasPassword: true }, logs).limitReached
+            computeSmtpUsage({
+                ...profile,
+                hasPassword: Boolean(profile.passwordEncrypted),
+                hasOAuthToken: Boolean(profile.oauthRefreshTokenEncrypted)
+            }, logs).limitReached
         );
         if (anyConfiguredButLimited) {
-            throw new Error('Hourly or daily SMTP sending limit has been reached for all configured SMTP accounts.');
+            throw new Error('Hourly or daily sending limit has been reached for all configured sender accounts.');
         }
         const modeLabel = useSpecificProfile
-            ? 'selected SMTP'
+            ? 'selected sender'
             : (normalized.autoConfig === 'custom'
                 ? 'Custom SMTP'
-                : (normalized.autoConfig === 'all' ? 'SMTP' : 'Free SMTP (Gmail, Yahoo, or Hotmail)'));
-        throw new Error(`Configure and enable at least one ${modeLabel} account with email, username, and password in App Settings.`);
+                : (normalized.autoConfig === 'gmail-oauth'
+                    ? 'Gmail OAuth2'
+                    : (normalized.autoConfig === 'all' ? 'SMTP or Gmail OAuth2' : 'Free SMTP (Gmail, Yahoo, or Hotmail)')));
+        throw new Error(`Configure, authorize, and enable at least one ${modeLabel} account in App Settings.`);
     }
     return resolved;
 }
@@ -1630,30 +1828,81 @@ function registerIpcHandlers() {
             const senderNames = Array.isArray(rawProfile.senderNames)
                 ? parseSenderNamesText(rawProfile.senderNames.join('\n'))
                 : parseSenderNamesText(rawProfile.senderNames);
-            nextProfiles.push({
-                id: String(rawProfile.id),
-                provider: String(rawProfile.provider || (rawProfile.kind === 'custom' ? 'custom' : findFreePreset(rawProfile).provider)),
-                kind: rawProfile.kind === 'custom' ? 'custom' : 'free',
-                label: String(rawProfile.label || rawProfile.host || 'SMTP').trim(),
-                senderName: String(rawProfile.senderName || '').trim(),
-                senderNames,
-                rotateSenderNames: rawProfile.rotateSenderNames !== false,
-                hourlyLimit: Math.max(0, Math.floor(Number(rawProfile.hourlyLimit) || 0)),
-                dailyLimit: Math.max(0, Math.floor(Number(rawProfile.dailyLimit) || 0)),
-                email: String(rawProfile.email || '').trim(),
-                host: String(rawProfile.host || '').trim(),
-                port: Number(rawProfile.port) || 587,
-                secure: rawProfile.secure === true,
-                username: String(rawProfile.username || '').trim(),
-                passwordEncrypted,
-                enabled: rawProfile.enabled !== false,
-                disabled: rawProfile.disabled === true
-            });
+            const isOAuth = rawProfile.kind === 'gmail-oauth';
+            const pending = pendingOAuthSecrets.get(String(rawProfile.id));
+            let oauthClientSecretEncrypted = prev.oauthClientSecretEncrypted || '';
+            let oauthRefreshTokenEncrypted = prev.oauthRefreshTokenEncrypted || '';
+            if (isOAuth && pending) {
+                if (pending.clientSecret) {
+                    if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+                        throw new Error('Secure credential storage is unavailable on this system; OAuth credentials were not saved.');
+                    }
+                    oauthClientSecretEncrypted = (await safeStorage.encryptStringAsync(pending.clientSecret)).toString('base64');
+                }
+                if (pending.refreshToken) {
+                    if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+                        throw new Error('Secure credential storage is unavailable on this system; OAuth token was not saved.');
+                    }
+                    oauthRefreshTokenEncrypted = (await safeStorage.encryptStringAsync(pending.refreshToken)).toString('base64');
+                }
+                pendingOAuthSecrets.delete(String(rawProfile.id));
+            }
+            if (isOAuth) {
+                nextProfiles.push({
+                    id: String(rawProfile.id),
+                    provider: 'gmail-oauth',
+                    kind: 'gmail-oauth',
+                    label: String(rawProfile.label || rawProfile.oauthAuthorizedEmail || rawProfile.email || 'Gmail OAuth2').trim(),
+                    senderName: String(rawProfile.senderName || '').trim(),
+                    senderNames,
+                    rotateSenderNames: rawProfile.rotateSenderNames !== false,
+                    hourlyLimit: Math.max(0, Math.floor(Number(rawProfile.hourlyLimit) || 0)),
+                    dailyLimit: Math.max(0, Math.floor(Number(rawProfile.dailyLimit) || 0)),
+                    email: String(rawProfile.email || pending?.authorizedEmail || prev.oauthAuthorizedEmail || '').trim(),
+                    host: 'smtp.gmail.com',
+                    port: 465,
+                    secure: true,
+                    username: String(rawProfile.email || pending?.authorizedEmail || prev.oauthAuthorizedEmail || '').trim(),
+                    passwordEncrypted: '',
+                    oauthTransport: rawProfile.oauthTransport === 'nodemailer-oauth2' ? 'nodemailer-oauth2' : 'gmail-api',
+                    oauthProjectId: String(rawProfile.oauthProjectId || pending?.projectId || prev.oauthProjectId || '').trim(),
+                    oauthClientId: String(rawProfile.oauthClientId || pending?.clientId || prev.oauthClientId || '').trim(),
+                    oauthAuthUri: String(rawProfile.oauthAuthUri || pending?.authUri || prev.oauthAuthUri || 'https://accounts.google.com/o/oauth2/auth').trim(),
+                    oauthTokenUri: String(rawProfile.oauthTokenUri || pending?.tokenUri || prev.oauthTokenUri || 'https://oauth2.googleapis.com/token').trim(),
+                    oauthRedirectUris: Array.isArray(rawProfile.oauthRedirectUris) ? rawProfile.oauthRedirectUris : (pending?.redirectUris || prev.oauthRedirectUris || ['http://localhost']),
+                    oauthClientSecretEncrypted,
+                    oauthRefreshTokenEncrypted,
+                    oauthAuthorizedEmail: String(rawProfile.oauthAuthorizedEmail || pending?.authorizedEmail || prev.oauthAuthorizedEmail || '').trim(),
+                    oauthAuthorizedAt: String(rawProfile.oauthAuthorizedAt || pending?.authorizedAt || prev.oauthAuthorizedAt || '').trim(),
+                    enabled: rawProfile.enabled !== false,
+                    disabled: rawProfile.disabled === true
+                });
+            } else {
+                nextProfiles.push({
+                    id: String(rawProfile.id),
+                    provider: String(rawProfile.provider || (rawProfile.kind === 'custom' ? 'custom' : findFreePreset(rawProfile).provider)),
+                    kind: rawProfile.kind === 'custom' ? 'custom' : 'free',
+                    label: String(rawProfile.label || rawProfile.host || 'SMTP').trim(),
+                    senderName: String(rawProfile.senderName || '').trim(),
+                    senderNames,
+                    rotateSenderNames: rawProfile.rotateSenderNames !== false,
+                    hourlyLimit: Math.max(0, Math.floor(Number(rawProfile.hourlyLimit) || 0)),
+                    dailyLimit: Math.max(0, Math.floor(Number(rawProfile.dailyLimit) || 0)),
+                    email: String(rawProfile.email || '').trim(),
+                    host: String(rawProfile.host || '').trim(),
+                    port: Number(rawProfile.port) || 587,
+                    secure: rawProfile.secure === true,
+                    username: String(rawProfile.username || '').trim(),
+                    passwordEncrypted,
+                    enabled: rawProfile.enabled !== false,
+                    disabled: rawProfile.disabled === true
+                });
+            }
         }
 
         store.settings = ensureNormalizedSettings({
             ...current,
-            autoConfig: ['free', 'custom', 'all'].includes(input.autoConfig) ? input.autoConfig : 'free',
+            autoConfig: ['free', 'custom', 'gmail-oauth', 'all'].includes(input.autoConfig) ? input.autoConfig : 'free',
             deliveryMode: normalizeDeliveryMode(input.deliveryMode),
             campaignSendingMode: normalizeCampaignSendingMode(input.campaignSendingMode),
             activeProfileId: String(input.activeProfileId || current.activeProfileId),
@@ -1797,11 +2046,277 @@ function registerIpcHandlers() {
         return { cancelled: false, filePath: selection.filePath };
     });
 
+    ipcMain.handle('settings:pick-gmail-oauth-config', async (_event, payload = {}) => {
+        const selection = await dialog.showOpenDialog(mainWindow, {
+            title: 'Select Google OAuth2 Mail API Config (.json)',
+            filters: [
+                { name: 'JSON files (*.json)', extensions: ['json'] },
+                { name: 'All files', extensions: ['*'] }
+            ],
+            properties: ['openFile']
+        });
+        if (selection.canceled || !selection.filePaths[0]) return { cancelled: true };
+
+        const rawText = await fs.readFile(selection.filePaths[0], 'utf8');
+        const parsed = parseGoogleOAuthConfig(rawText);
+        const profileId = String(payload.profileId || '').trim();
+        if (profileId) {
+            const prev = pendingOAuthSecrets.get(profileId) || {};
+            pendingOAuthSecrets.set(profileId, {
+                ...prev,
+                clientId: parsed.clientId,
+                clientSecret: parsed.clientSecret,
+                projectId: parsed.projectId,
+                authUri: parsed.authUri,
+                tokenUri: parsed.tokenUri,
+                redirectUris: parsed.redirectUris
+            });
+        }
+        return {
+            cancelled: false,
+            fileName: path.basename(selection.filePaths[0]),
+            clientType: parsed.clientType,
+            projectId: parsed.projectId,
+            clientId: parsed.clientId,
+            authUri: parsed.authUri,
+            tokenUri: parsed.tokenUri,
+            redirectUris: parsed.redirectUris
+        };
+    });
+
+    ipcMain.handle('settings:authorize-gmail-oauth', async (_event, input = {}) => {
+        const profileId = String(input.profileId || '').trim();
+        if (!profileId) throw new Error('Select or add a Gmail OAuth2 profile first.');
+        const current = ensureNormalizedSettings(store.settings);
+        const savedProfile = current.smtpProfiles.find((p) => p.id === profileId);
+        const pending = pendingOAuthSecrets.get(profileId) || {};
+
+        const clientId = String(input.oauthClientId || pending.clientId || savedProfile?.oauthClientId || '').trim();
+        const clientSecret = pending.clientSecret || await decryptPassword(savedProfile?.oauthClientSecretEncrypted || '');
+        const authUri = String(input.oauthAuthUri || pending.authUri || savedProfile?.oauthAuthUri || 'https://accounts.google.com/o/oauth2/auth').trim();
+        const tokenUri = String(input.oauthTokenUri || pending.tokenUri || savedProfile?.oauthTokenUri || 'https://oauth2.googleapis.com/token').trim();
+        const projectId = String(input.oauthProjectId || pending.projectId || savedProfile?.oauthProjectId || '').trim();
+        const loginHint = String(input.email || '').trim();
+
+        if (!clientId || !clientSecret) {
+            throw new Error('Upload a valid Google OAuth2 client config JSON file first.');
+        }
+        if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+            throw new Error('Secure credential storage is unavailable on this system.');
+        }
+
+        const codeVerifier = crypto.randomBytes(32).toString('base64url');
+        const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+        const oauthState = crypto.randomBytes(16).toString('hex');
+
+        const authResult = await new Promise((resolve, reject) => {
+            let settled = false;
+            const server = http.createServer(async (req, res) => {
+                if (settled) {
+                    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+                    res.end('<h3>You may close this tab and return to ZenMailer.</h3>');
+                    return;
+                }
+                try {
+                    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+                    if (reqUrl.pathname !== '/oauth2callback') {
+                        res.writeHead(404);
+                        res.end();
+                        return;
+                    }
+                    const returnedState = reqUrl.searchParams.get('state');
+                    const errParam = reqUrl.searchParams.get('error');
+                    const code = reqUrl.searchParams.get('code');
+
+                    if (returnedState !== oauthState) {
+                        throw new Error('OAuth state mismatch. Please retry authorization.');
+                    }
+                    if (errParam) {
+                        throw new Error(`Google authorization declined: ${errParam}`);
+                    }
+                    if (!code) {
+                        throw new Error('Authorization code missing from Google callback.');
+                    }
+
+                    const redirectUri = `http://127.0.0.1:${server.address().port}/oauth2callback`;
+                    const tokenRes = await fetch(tokenUri, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                        body: new URLSearchParams({
+                            code,
+                            client_id: clientId,
+                            client_secret: clientSecret,
+                            redirect_uri: redirectUri,
+                            code_verifier: codeVerifier,
+                            grant_type: 'authorization_code'
+                        })
+                    });
+                    const tokenData = await tokenRes.json().catch(() => ({}));
+                    if (!tokenRes.ok || !tokenData.access_token) {
+                        throw new Error(`Token exchange failed (${tokenRes.status}): ${tokenData.error_description || tokenData.error || tokenRes.statusText}`);
+                    }
+                    if (!tokenData.refresh_token && !savedProfile?.oauthRefreshTokenEncrypted) {
+                        throw new Error('Google did not return a refresh token. Revoke app access in your Google Account permissions and authorize again.');
+                    }
+
+                    let authorizedEmail = loginHint;
+                    try {
+                        const userRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+                            headers: { Authorization: `Bearer ${tokenData.access_token}` }
+                        });
+                        const userData = await userRes.json().catch(() => ({}));
+                        if (userRes.ok && userData.email) authorizedEmail = String(userData.email).trim();
+                    } catch (_ignore) {
+                        // Fall back to user-entered email if userinfo lookup fails.
+                    }
+
+                    settled = true;
+                    clearTimeout(timeoutId);
+                    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+                    res.end(
+                        '<!doctype html><html><body style="font-family:Segoe UI,Arial,sans-serif;padding:40px;text-align:center;color:#141926;">'
+                        + '<h2 style="color:#10a37f;">Gmail OAuth2 Authorization Complete</h2>'
+                        + `<p>Authorized account: <strong>${escapeHtmlBasic(authorizedEmail || 'Gmail')}</strong></p>`
+                        + '<p>You can close this browser tab and return to ZenMailer.</p>'
+                        + '</body></html>'
+                    );
+                    server.close();
+                    resolve({
+                        refreshToken: tokenData.refresh_token || '',
+                        authorizedEmail,
+                        authorizedAt: new Date().toISOString()
+                    });
+                } catch (err) {
+                    settled = true;
+                    clearTimeout(timeoutId);
+                    res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+                    res.end(`<!doctype html><html><body style="font-family:Segoe UI,Arial,sans-serif;padding:40px;text-align:center;"><h2 style="color:#c6282e;">Authorization Failed</h2><p>${escapeHtmlBasic(err.message)}</p></body></html>`);
+                    server.close();
+                    reject(err);
+                }
+            });
+
+            const timeoutId = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                server.close();
+                reject(new Error('Google authorization timed out after 3 minutes. Please try again.'));
+            }, 180000);
+
+            server.on('error', (err) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeoutId);
+                reject(err);
+            });
+
+            server.listen(0, '127.0.0.1', () => {
+                const port = server.address()?.port;
+                const redirectUri = `http://127.0.0.1:${port}/oauth2callback`;
+                const authUrl = new URL(authUri);
+                authUrl.searchParams.set('client_id', clientId);
+                authUrl.searchParams.set('redirect_uri', redirectUri);
+                authUrl.searchParams.set('response_type', 'code');
+                authUrl.searchParams.set('scope', 'https://mail.google.com/ https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email');
+                authUrl.searchParams.set('access_type', 'offline');
+                authUrl.searchParams.set('prompt', 'consent');
+                authUrl.searchParams.set('state', oauthState);
+                authUrl.searchParams.set('code_challenge', codeChallenge);
+                authUrl.searchParams.set('code_challenge_method', 'S256');
+                if (loginHint) authUrl.searchParams.set('login_hint', loginHint);
+                void shell.openExternal(authUrl.toString());
+            });
+        });
+
+        const fallbackRefresh = authResult.refreshToken
+            ? authResult.refreshToken
+            : await decryptPassword(savedProfile?.oauthRefreshTokenEncrypted || '');
+
+        pendingOAuthSecrets.set(profileId, {
+            ...pending,
+            clientId,
+            clientSecret,
+            projectId,
+            authUri,
+            tokenUri,
+            refreshToken: fallbackRefresh,
+            authorizedEmail: authResult.authorizedEmail,
+            authorizedAt: authResult.authorizedAt
+        });
+
+        // Also update persisted store immediately if this profile already exists
+        if (savedProfile) {
+            const idx = current.smtpProfiles.findIndex((p) => p.id === profileId);
+            if (idx >= 0) {
+                current.smtpProfiles[idx] = {
+                    ...current.smtpProfiles[idx],
+                    email: current.smtpProfiles[idx].email || authResult.authorizedEmail,
+                    username: current.smtpProfiles[idx].email || authResult.authorizedEmail,
+                    oauthProjectId: projectId,
+                    oauthClientId: clientId,
+                    oauthAuthUri: authUri,
+                    oauthTokenUri: tokenUri,
+                    oauthClientSecretEncrypted: (await safeStorage.encryptStringAsync(clientSecret)).toString('base64'),
+                    oauthRefreshTokenEncrypted: (await safeStorage.encryptStringAsync(fallbackRefresh)).toString('base64'),
+                    oauthAuthorizedEmail: authResult.authorizedEmail,
+                    oauthAuthorizedAt: authResult.authorizedAt
+                };
+                store.settings = ensureNormalizedSettings(current);
+                await persistStore();
+            }
+        }
+
+        return {
+            ok: true,
+            authorizedEmail: authResult.authorizedEmail,
+            authorizedAt: authResult.authorizedAt,
+            hasOAuthConfig: true,
+            hasOAuthToken: true
+        };
+    });
+
     ipcMain.handle('settings:test-smtp', async (_event, input = {}) => {
         const current = ensureNormalizedSettings(store.settings);
         const profile = input.profileId
             ? current.smtpProfiles.find((p) => p.id === input.profileId)
             : null;
+
+        if (input.kind === 'gmail-oauth' || profile?.kind === 'gmail-oauth') {
+            const profileId = String(input.profileId || profile?.id || '');
+            const pending = pendingOAuthSecrets.get(profileId) || {};
+            const clientId = String(input.oauthClientId || pending.clientId || profile?.oauthClientId || '').trim();
+            const clientSecret = pending.clientSecret || await decryptPassword(profile?.oauthClientSecretEncrypted || '');
+            const refreshToken = pending.refreshToken || await decryptPassword(profile?.oauthRefreshTokenEncrypted || '');
+            const tokenUri = String(input.oauthTokenUri || pending.tokenUri || profile?.oauthTokenUri || 'https://oauth2.googleapis.com/token').trim();
+            const email = String(input.email || pending.authorizedEmail || profile?.email || '').trim();
+            const oauthTransport = input.oauthTransport === 'nodemailer-oauth2' ? 'nodemailer-oauth2' : 'gmail-api';
+            if (!clientId || !clientSecret) {
+                throw new Error('Upload a valid Google OAuth2 client config JSON file first.');
+            }
+            if (!refreshToken) {
+                throw new Error('Click "Authorize Google Account" first to connect Gmail OAuth2.');
+            }
+            if (!email) {
+                throw new Error('Enter your Gmail sender address first.');
+            }
+            const transporter = await createProfileTransport({
+                kind: 'gmail-oauth',
+                email,
+                oauthClientId: clientId,
+                oauthTokenUri: tokenUri,
+                oauthTransport
+            }, { clientSecret, refreshToken });
+            try {
+                await transporter.verify();
+                const modeLabel = oauthTransport === 'nodemailer-oauth2'
+                    ? 'Nodemailer OAuth2 (SMTP XOAUTH2)'
+                    : 'Gmail REST API';
+                return { ok: true, message: `${modeLabel} verified (${email}).` };
+            } finally {
+                transporter.close();
+            }
+        }
+
         const encryptedFallback = input.profileId ? (profile?.passwordEncrypted || '') : current.passwordEncrypted;
         const password = String(input.password || '') || await decryptPassword(encryptedFallback);
         const transporter = nodemailer.createTransport(smtpOptions(input, password));

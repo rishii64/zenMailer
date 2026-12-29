@@ -420,17 +420,22 @@ function updateFooter() {
     elements.stopButton.disabled = !state.campaigns.some((campaign) => campaign.status === 'sending');
 }
 
+function profileHasCredentials(p) {
+    if (!p) return false;
+    if (p.kind === 'gmail-oauth') {
+        return Boolean(p.email && p.oauthClientId && p.hasOAuthConfig && p.hasOAuthToken);
+    }
+    return Boolean(p.host && p.email && (p.username || p.email) && (p.hasPassword || p.password));
+}
+
 function configuredActiveSenders(settings = state.settings) {
-    const autoConfig = ['free', 'custom', 'all'].includes(settings?.autoConfig) ? settings.autoConfig : 'free';
+    const autoConfig = ['free', 'custom', 'gmail-oauth', 'all'].includes(settings?.autoConfig) ? settings.autoConfig : 'free';
     const profiles = Array.isArray(settings?.smtpProfiles) ? settings.smtpProfiles : [];
     return profiles.filter((p) =>
         (autoConfig === 'all' || p.kind === autoConfig)
         && p.enabled !== false
         && p.disabled !== true
-        && p.host
-        && p.email
-        && (p.username || p.email)
-        && (p.hasPassword || p.password)
+        && profileHasCredentials(p)
     );
 }
 
@@ -438,17 +443,20 @@ function renderSender() {
     const readySenders = configuredActiveSenders();
     const primary = readySenders[0];
     const email = primary?.email || state.settings.email || '';
-    const host = primary?.host || state.settings.host || '';
+    const isOAuth = primary?.kind === 'gmail-oauth';
+    const host = isOAuth
+        ? (primary.oauthTransport === 'nodemailer-oauth2' ? 'Nodemailer OAuth2' : 'Gmail REST API')
+        : (primary?.host || state.settings.host || '');
     const port = primary?.port || state.settings.port || 587;
     document.querySelector('#sender-email').textContent = email || 'Not configured';
     if (readySenders.length > 1) {
         document.querySelector('#sender-host').textContent = `${host} · ${readySenders.length} active senders`;
     } else {
         document.querySelector('#sender-host').textContent = email
-            ? `${host || 'SMTP host missing'} · port ${port}`
-            : 'Add SMTP details in App Settings.';
+            ? (isOAuth ? host : `${host || 'SMTP host missing'} · port ${port}`)
+            : 'Add SMTP or Gmail OAuth2 in App Settings.';
     }
-    document.querySelector('.sender-dot').style.background = email && host ? '#63a36f' : '#98a39c';
+    document.querySelector('.sender-dot').style.background = email && (isOAuth || host) ? '#63a36f' : '#98a39c';
 }
 
 function renderAll() {
@@ -1145,7 +1153,7 @@ function defaultSmtpDraftFromSettings(settings = {}) {
     const profiles = Array.isArray(settings.smtpProfiles) && settings.smtpProfiles.length
         ? settings.smtpProfiles.map((p) => ({ ...p, password: '' }))
         : fallbackProfiles;
-    const autoConfig = ['free', 'custom', 'all'].includes(settings.autoConfig) ? settings.autoConfig : 'free';
+    const autoConfig = ['free', 'custom', 'gmail-oauth', 'all'].includes(settings.autoConfig) ? settings.autoConfig : 'free';
     const validModes = ['serial-all', 'rotate', 'sender-names-rotate', 'sender-names-serial'];
     return {
         autoConfig,
@@ -1195,7 +1203,9 @@ function syncProfileEditorToDraft() {
     if (!profile) return;
     const canRename = !BUILT_IN_FREE_IDS.has(profile.id);
     if (canRename) {
-        const fallbackLabel = profile.kind === 'custom' ? 'Custom SMTP' : (FREE_PROVIDER_TEMPLATES[profile.provider]?.label || 'SMTP');
+        const fallbackLabel = profile.kind === 'custom'
+            ? 'Custom SMTP'
+            : (profile.kind === 'gmail-oauth' ? 'Gmail OAuth2' : (FREE_PROVIDER_TEMPLATES[profile.provider]?.label || 'SMTP'));
         profile.label = document.querySelector('#setting-profile-label').value.trim() || fallbackLabel;
     }
     if (profile.kind === 'custom') {
@@ -1203,22 +1213,30 @@ function syncProfileEditorToDraft() {
         profile.port = Number(document.querySelector('#setting-port').value) || 587;
         profile.secure = document.querySelector('#setting-secure').value === 'true';
     }
+    if (profile.kind === 'gmail-oauth') {
+        const selTransport = document.querySelector('#setting-oauth-transport')?.value;
+        profile.oauthTransport = selTransport === 'nodemailer-oauth2' ? 'nodemailer-oauth2' : 'gmail-api';
+    }
     const previousEmail = profile.email;
     profile.senderName = document.querySelector('#setting-name').value.trim();
     profile.hourlyLimit = Math.max(0, Math.floor(Number(document.querySelector('#setting-smtp-hourly-limit').value) || 0));
     profile.dailyLimit = Math.max(0, Math.floor(Number(document.querySelector('#setting-smtp-daily-limit').value) || 0));
     profile.email = document.querySelector('#setting-email').value.trim();
-    const enteredUsername = document.querySelector('#setting-username').value.trim();
-    if (!enteredUsername || enteredUsername === previousEmail) {
-        profile.username = profile.email;
-        if (!enteredUsername && profile.email) {
-            document.querySelector('#setting-username').value = profile.email;
+    if (profile.kind !== 'gmail-oauth') {
+        const enteredUsername = document.querySelector('#setting-username').value.trim();
+        if (!enteredUsername || enteredUsername === previousEmail) {
+            profile.username = profile.email;
+            if (!enteredUsername && profile.email) {
+                document.querySelector('#setting-username').value = profile.email;
+            }
+        } else {
+            profile.username = enteredUsername;
         }
+        const enteredPwd = document.querySelector('#setting-password').value;
+        if (enteredPwd) profile.password = enteredPwd;
     } else {
-        profile.username = enteredUsername;
+        profile.username = profile.email;
     }
-    const enteredPwd = document.querySelector('#setting-password').value;
-    if (enteredPwd) profile.password = enteredPwd;
     profile.enabled = document.querySelector('#setting-profile-enabled').checked;
     if (profile.enabled) profile.disabled = false;
 }
@@ -1254,13 +1272,13 @@ function updateSmtpLimitHighlightAndBanner(profile) {
     dailyInput.classList.toggle('is-limit-hit', dailyReached);
     dailyInput.closest('.field')?.classList.toggle('is-limit-hit-field', dailyReached);
 
-    const hasCreds = Boolean(profile.email && (profile.username || profile.email) && (profile.hasPassword || profile.password));
+    const hasCreds = profileHasCredentials(profile);
     const liveStatus = profile.disabled
         ? 'Auto-disabled'
         : (profile.enabled === false
             ? 'Paused'
             : (!hasCreds
-                ? 'Needs credentials'
+                ? (profile.kind === 'gmail-oauth' ? 'Needs OAuth setup' : 'Needs credentials')
                 : (dailyReached && hourlyReached
                     ? 'Hourly & Daily limit reached'
                     : (dailyReached ? 'Daily limit reached' : (hourlyReached ? 'Hourly limit reached' : 'Ready')))));
@@ -1283,9 +1301,10 @@ function renderSmtpProfileEditor() {
     }
     editorEl.hidden = false;
     const isCustom = profile.kind === 'custom';
+    const isOAuth = profile.kind === 'gmail-oauth';
     const isRemovable = !BUILT_IN_FREE_IDS.has(profile.id);
-    document.querySelector('#setting-profile-heading').textContent = profile.label || profile.host || 'SMTP Account';
-    document.querySelector('#setting-profile-badge').textContent = isCustom ? 'Custom' : 'Free';
+    document.querySelector('#setting-profile-heading').textContent = profile.label || profile.host || 'Sender Account';
+    document.querySelector('#setting-profile-badge').textContent = isOAuth ? 'Gmail OAuth2' : (isCustom ? 'Custom' : 'Free');
     document.querySelector('#setting-remove-custom-btn').hidden = !isRemovable;
 
     const labelInput = document.querySelector('#setting-profile-label');
@@ -1296,19 +1315,50 @@ function renderSmtpProfileEditor() {
     document.querySelector('#setting-smtp-hourly-limit').value = String(profile.hourlyLimit || 0);
     document.querySelector('#setting-smtp-daily-limit').value = String(profile.dailyLimit || 0);
     document.querySelector('#setting-email').value = profile.email || '';
-    const hostInput = document.querySelector('#setting-host');
-    const portInput = document.querySelector('#setting-port');
-    const secureSelect = document.querySelector('#setting-secure');
-    hostInput.value = profile.host || '';
-    hostInput.readOnly = !isCustom;
-    portInput.value = String(profile.port || 587);
-    portInput.readOnly = !isCustom;
-    secureSelect.value = String(profile.secure === true);
-    secureSelect.disabled = !isCustom;
-    document.querySelector('#setting-username').value = profile.username || profile.email || '';
-    const pwdInput = document.querySelector('#setting-password');
-    pwdInput.value = profile.password || '';
-    pwdInput.placeholder = profile.hasPassword ? 'Saved (leave blank to keep)' : 'App password or SMTP secret';
+
+    document.querySelector('#setting-smtp-only-fields').hidden = isOAuth;
+    document.querySelector('#setting-oauth-fields').hidden = !isOAuth;
+
+    if (isOAuth) {
+        document.querySelector('#setting-oauth-transport').value = profile.oauthTransport === 'nodemailer-oauth2' ? 'nodemailer-oauth2' : 'gmail-api';
+        const configStatusEl = document.querySelector('#setting-oauth-config-status');
+        if (profile.hasOAuthConfig && profile.oauthClientId) {
+            const projText = profile.oauthProjectId ? `${profile.oauthProjectId} · ` : '';
+            configStatusEl.textContent = `Loaded (${projText}${profile.oauthClientId.slice(0, 20)}…)`;
+            configStatusEl.className = 'oauth-status-text is-ok';
+        } else {
+            configStatusEl.textContent = 'No OAuth2 JSON uploaded';
+            configStatusEl.className = 'oauth-status-text is-missing';
+        }
+        const authStatusEl = document.querySelector('#setting-oauth-auth-status');
+        const authBtn = document.querySelector('#setting-oauth-authorize-btn');
+        if (profile.hasOAuthToken) {
+            authStatusEl.textContent = `Authorized as ${profile.oauthAuthorizedEmail || profile.email || 'Google account'}`;
+            authStatusEl.className = 'oauth-status-text is-ok';
+            authBtn.textContent = 'Re-authorize';
+        } else {
+            authStatusEl.textContent = 'Not authorized yet';
+            authStatusEl.className = 'oauth-status-text is-missing';
+            authBtn.textContent = 'Authorize Google';
+        }
+        authBtn.disabled = !(profile.hasOAuthConfig && profile.oauthClientId);
+        document.querySelector('#test-smtp').textContent = profile.oauthTransport === 'nodemailer-oauth2' ? 'Test OAuth2' : 'Test API';
+    } else {
+        const hostInput = document.querySelector('#setting-host');
+        const portInput = document.querySelector('#setting-port');
+        const secureSelect = document.querySelector('#setting-secure');
+        hostInput.value = profile.host || '';
+        hostInput.readOnly = !isCustom;
+        portInput.value = String(profile.port || 587);
+        portInput.readOnly = !isCustom;
+        secureSelect.value = String(profile.secure === true);
+        secureSelect.disabled = !isCustom;
+        document.querySelector('#setting-username').value = profile.username || profile.email || '';
+        const pwdInput = document.querySelector('#setting-password');
+        pwdInput.value = profile.password || '';
+        pwdInput.placeholder = profile.hasPassword ? 'Saved (leave blank to keep)' : 'App password or SMTP secret';
+        document.querySelector('#test-smtp').textContent = 'Test SMTP';
+    }
     document.querySelector('#setting-profile-enabled').checked = profile.enabled !== false && profile.disabled !== true;
 
     updateSmtpLimitHighlightAndBanner(profile);
@@ -1319,9 +1369,11 @@ function renderSmtpProfileList({ preserveEditorInputs = false } = {}) {
     if (!draft) return;
     const caption = draft.autoConfig === 'custom'
         ? 'Custom SMTP servers (add one or more custom SMTP accounts)'
-        : (draft.autoConfig === 'all'
-            ? 'All enabled SMTP accounts send serially to each opted-in recipient'
-            : 'Free SMTP presets: Gmail, Yahoo & Hotmail (add extra accounts anytime)');
+        : (draft.autoConfig === 'gmail-oauth'
+            ? 'Gmail OAuth2 accounts (send via Gmail REST API or Nodemailer OAuth2)'
+            : (draft.autoConfig === 'all'
+                ? 'All enabled SMTP & Gmail OAuth2 accounts send serially to each opted-in recipient'
+                : 'Free SMTP presets: Gmail, Yahoo & Hotmail (add extra accounts anytime)'));
     document.querySelector('#smtp-mode-caption').textContent = caption;
 
     const visible = draft.smtpProfiles.filter((p) => draft.autoConfig === 'all' || p.kind === draft.autoConfig);
@@ -1332,7 +1384,7 @@ function renderSmtpProfileList({ preserveEditorInputs = false } = {}) {
     const listEl = document.querySelector('#setting-profile-list');
     listEl.innerHTML = visible.map((profile) => {
         const isActive = profile.id === draft.activeProfileId;
-        const hasCreds = Boolean(profile.email && (profile.username || profile.email) && (profile.hasPassword || profile.password));
+        const hasCreds = profileHasCredentials(profile);
         const usage = profile.usage || {};
         const hourlySent = usage.hourlySent || 0;
         const dailySent = usage.dailySent || 0;
@@ -1349,18 +1401,21 @@ function renderSmtpProfileList({ preserveEditorInputs = false } = {}) {
             : (profile.enabled === false
                 ? 'Disabled'
                 : (!hasCreds
-                    ? 'Needs credentials'
+                    ? (profile.kind === 'gmail-oauth' ? 'Needs OAuth setup' : 'Needs credentials')
                     : (dailyReached && hourlyReached
                         ? 'Hourly & Daily limit reached'
                         : (dailyReached ? 'Daily limit reached' : (hourlyReached ? 'Hourly limit reached' : 'Ready')))));
         const hrText = `${hourlySent}/${hourlyLimit > 0 ? hourlyLimit : '∞'}`;
         const dayText = `${dailySent}/${dailyLimit > 0 ? dailyLimit : '∞'}`;
+        const subText = profile.kind === 'gmail-oauth'
+            ? `${profile.oauthTransport === 'nodemailer-oauth2' ? 'Nodemailer OAuth2' : 'Gmail REST API'} · ${profile.email || profile.oauthAuthorizedEmail || 'Not authorized'}`
+            : (profile.email || profile.host || 'Not configured');
         return `<button type="button" class="smtp-profile-card ${isActive ? 'active' : ''}" data-smtp-profile="${escapeHtml(profile.id)}" role="option" aria-selected="${String(isActive)}">
             <div class="smtp-profile-card-top">
-                <span class="smtp-profile-card-name">${escapeHtml(profile.label || profile.host || 'Custom SMTP')}</span>
+                <span class="smtp-profile-card-name">${escapeHtml(profile.label || profile.host || 'Sender Account')}</span>
                 <span class="smtp-status-dot ${dotClass}" title="${escapeHtml(statusText)}"></span>
             </div>
-            <div class="smtp-profile-card-sub">${escapeHtml(profile.email || profile.host || 'Not configured')}</div>
+            <div class="smtp-profile-card-sub">${escapeHtml(subText)}</div>
             <div class="smtp-profile-card-meta">
                 <span class="${limitReached || profile.disabled ? 'usage-hit-red' : ''}">${escapeHtml(statusText)}</span>
                 <span>·</span>
@@ -1384,7 +1439,39 @@ function addSmtpProfile(requestedProvider = null) {
     const isCustom = providerKey === 'custom';
 
     let newProfile;
-    if (isCustom) {
+    if (providerKey === 'gmail-oauth') {
+        const count = state.settingsDraft.smtpProfiles.filter((p) => p.kind === 'gmail-oauth').length + 1;
+        newProfile = {
+            id: `gmail-oauth-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+            provider: 'gmail-oauth',
+            kind: 'gmail-oauth',
+            label: `Gmail OAuth2 ${count}`,
+            senderName: '',
+            email: '',
+            host: 'smtp.gmail.com',
+            port: 465,
+            secure: true,
+            username: '',
+            password: '',
+            hasPassword: false,
+            oauthTransport: 'gmail-api',
+            oauthProjectId: '',
+            oauthClientId: '',
+            oauthAuthUri: 'https://accounts.google.com/o/oauth2/auth',
+            oauthTokenUri: 'https://oauth2.googleapis.com/token',
+            oauthRedirectUris: ['http://localhost'],
+            oauthAuthorizedEmail: '',
+            oauthAuthorizedAt: '',
+            hasOAuthConfig: false,
+            hasOAuthToken: false,
+            enabled: true,
+            disabled: false
+        };
+        if (state.settingsDraft.autoConfig === 'free' || state.settingsDraft.autoConfig === 'custom') {
+            state.settingsDraft.autoConfig = 'gmail-oauth';
+            document.querySelector('#setting-auto-config').value = 'gmail-oauth';
+        }
+    } else if (isCustom) {
         const count = state.settingsDraft.smtpProfiles.filter((p) => p.kind === 'custom').length + 1;
         newProfile = {
             id: `custom-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
@@ -1402,7 +1489,7 @@ function addSmtpProfile(requestedProvider = null) {
             enabled: true,
             disabled: false
         };
-        if (state.settingsDraft.autoConfig === 'free') {
+        if (state.settingsDraft.autoConfig === 'free' || state.settingsDraft.autoConfig === 'gmail-oauth') {
             state.settingsDraft.autoConfig = 'custom';
             document.querySelector('#setting-auto-config').value = 'custom';
         }
@@ -1425,7 +1512,7 @@ function addSmtpProfile(requestedProvider = null) {
             enabled: true,
             disabled: false
         };
-        if (state.settingsDraft.autoConfig === 'custom') {
+        if (state.settingsDraft.autoConfig === 'custom' || state.settingsDraft.autoConfig === 'gmail-oauth') {
             state.settingsDraft.autoConfig = 'free';
             document.querySelector('#setting-auto-config').value = 'free';
         }
@@ -1548,7 +1635,7 @@ function settingsFromForm() {
     const selectedCampaignMode = document.querySelector('#setting-campaign-mode').value;
     const validModes = ['serial-all', 'rotate', 'sender-names-rotate', 'sender-names-serial'];
     return {
-        autoConfig: ['free', 'custom', 'all'].includes(selectedAutoConfig) ? selectedAutoConfig : 'free',
+        autoConfig: ['free', 'custom', 'gmail-oauth', 'all'].includes(selectedAutoConfig) ? selectedAutoConfig : 'free',
         deliveryMode: validModes.includes(selectedDeliveryMode) ? selectedDeliveryMode : 'serial-all',
         campaignSendingMode: selectedCampaignMode === 'rotate' ? 'rotate' : 'serial',
         activeProfileId: draft.activeProfileId,
@@ -3618,13 +3705,83 @@ document.querySelector('#setting-auto-config').addEventListener('change', (event
     if (!state.settingsDraft) return;
     syncProfileEditorToDraft();
     const val = event.target.value;
-    state.settingsDraft.autoConfig = ['free', 'custom', 'all'].includes(val) ? val : 'free';
-    const hasCustom = state.settingsDraft.smtpProfiles.some((p) => p.kind === 'custom');
-    if (state.settingsDraft.autoConfig === 'custom' && !hasCustom) {
+    state.settingsDraft.autoConfig = ['free', 'custom', 'gmail-oauth', 'all'].includes(val) ? val : 'free';
+    if (state.settingsDraft.autoConfig === 'custom' && !state.settingsDraft.smtpProfiles.some((p) => p.kind === 'custom')) {
         addSmtpProfile('custom');
         return;
     }
+    if (state.settingsDraft.autoConfig === 'gmail-oauth' && !state.settingsDraft.smtpProfiles.some((p) => p.kind === 'gmail-oauth')) {
+        addSmtpProfile('gmail-oauth');
+        return;
+    }
     renderSmtpProfileList();
+});
+
+document.querySelector('#setting-oauth-transport').addEventListener('change', () => {
+    syncProfileEditorToDraft();
+    renderSmtpProfileEditor();
+    renderSmtpProfileList({ preserveEditorInputs: true });
+});
+
+document.querySelector('#setting-oauth-upload-btn').addEventListener('click', async () => {
+    const resultEl = document.querySelector('#smtp-result');
+    resultEl.textContent = '';
+    resultEl.classList.remove('error');
+    try {
+        syncProfileEditorToDraft();
+        const profile = activeDraftProfile();
+        if (!profile || profile.kind !== 'gmail-oauth') return;
+        const res = await api.pickGmailOAuthConfig({ profileId: profile.id });
+        if (res.cancelled) return;
+        profile.oauthProjectId = res.projectId || '';
+        profile.oauthClientId = res.clientId || '';
+        profile.oauthAuthUri = res.authUri || 'https://accounts.google.com/o/oauth2/auth';
+        profile.oauthTokenUri = res.tokenUri || 'https://oauth2.googleapis.com/token';
+        profile.oauthRedirectUris = res.redirectUris || ['http://localhost'];
+        profile.hasOAuthConfig = true;
+        renderSmtpProfileEditor();
+        renderSmtpProfileList({ preserveEditorInputs: true });
+        resultEl.textContent = `Loaded OAuth2 config from ${res.fileName}. Now click "Authorize Google".`;
+    } catch (error) {
+        resultEl.textContent = error.message || 'Could not load OAuth2 config file.';
+        resultEl.classList.add('error');
+    }
+});
+
+document.querySelector('#setting-oauth-authorize-btn').addEventListener('click', async () => {
+    const resultEl = document.querySelector('#smtp-result');
+    const authBtn = document.querySelector('#setting-oauth-authorize-btn');
+    resultEl.textContent = 'Opening browser for Google OAuth2 authorization…';
+    resultEl.classList.remove('error');
+    authBtn.disabled = true;
+    try {
+        syncProfileEditorToDraft();
+        const profile = activeDraftProfile();
+        if (!profile || profile.kind !== 'gmail-oauth') return;
+        const res = await api.authorizeGmailOAuth({
+            profileId: profile.id,
+            email: profile.email,
+            oauthClientId: profile.oauthClientId,
+            oauthProjectId: profile.oauthProjectId,
+            oauthAuthUri: profile.oauthAuthUri,
+            oauthTokenUri: profile.oauthTokenUri
+        });
+        profile.hasOAuthConfig = true;
+        profile.hasOAuthToken = true;
+        profile.oauthAuthorizedEmail = res.authorizedEmail || profile.email;
+        profile.oauthAuthorizedAt = res.authorizedAt || '';
+        if (!profile.email && res.authorizedEmail) {
+            profile.email = res.authorizedEmail;
+            profile.username = res.authorizedEmail;
+        }
+        renderSmtpProfileEditor();
+        renderSmtpProfileList({ preserveEditorInputs: true });
+        resultEl.textContent = `Authorized as ${profile.oauthAuthorizedEmail || profile.email}. Click OK to save or Test.`;
+    } catch (error) {
+        resultEl.textContent = error.message || 'Google authorization failed.';
+        resultEl.classList.add('error');
+        renderSmtpProfileEditor();
+    }
 });
 
 document.querySelector('#setting-add-custom-btn').addEventListener('click', () => addSmtpProfile());
@@ -4295,14 +4452,17 @@ document.querySelector('#settings-form').addEventListener('submit', async (event
 
 document.querySelector('#test-smtp').addEventListener('click', async () => {
     const result = document.querySelector('#smtp-result');
-    result.textContent = 'Testing SMTP connection…';
+    syncProfileEditorToDraft();
+    const profile = activeDraftProfile();
+    result.textContent = profile?.kind === 'gmail-oauth'
+        ? (profile.oauthTransport === 'nodemailer-oauth2' ? 'Testing Nodemailer OAuth2 connection…' : 'Testing Gmail REST API connection…')
+        : 'Testing SMTP connection…';
     result.classList.remove('error');
     try {
-        syncProfileEditorToDraft();
-        const profile = activeDraftProfile();
-        if (!profile) throw new Error('Select or add an SMTP account first.');
+        if (!profile) throw new Error('Select or add a sender account first.');
         const response = await api.testSmtp({
             profileId: profile.id,
+            kind: profile.kind,
             senderName: profile.senderName,
             email: profile.email,
             host: profile.host,
@@ -4310,11 +4470,14 @@ document.querySelector('#test-smtp').addEventListener('click', async () => {
             secure: profile.secure,
             username: profile.username,
             password: profile.password,
+            oauthTransport: profile.oauthTransport,
+            oauthClientId: profile.oauthClientId,
+            oauthTokenUri: profile.oauthTokenUri,
             connections: profile.connections
         });
         result.textContent = response.message;
     } catch (error) {
-        result.textContent = error.message || 'SMTP connection failed.';
+        result.textContent = error.message || 'Connection test failed.';
         result.classList.add('error');
     }
 });

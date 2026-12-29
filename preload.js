@@ -36,6 +36,8 @@ contextBridge.exposeInMainWorld('zenMailer', {
     getSettings: () => ipcRenderer.invoke('settings:get'),
     saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
     pickSenderNames: () => ipcRenderer.invoke('settings:pick-sender-names'),
+    pickGmailOAuthConfig: (payload) => ipcRenderer.invoke('settings:pick-gmail-oauth-config', payload),
+    authorizeGmailOAuth: (payload) => ipcRenderer.invoke('settings:authorize-gmail-oauth', payload),
     testSmtp: (settings) => ipcRenderer.invoke('settings:test-smtp', settings),
     getAnalyticsSummary: (filters) => ipcRenderer.invoke('analytics:get-summary', filters),
     exportAnalyticsReport: (payload) => ipcRenderer.invoke('analytics:export-report', payload),
