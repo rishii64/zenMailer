@@ -84,6 +84,16 @@
                     </span>
                     <span>Analytics</span>
                 </button>
+                <button id="license-btn" class="tool-button license-tool" type="button" data-action="license" title="License & Device Activation">
+                    <span class="tool-symbol" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"
+                            stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                        </svg>
+                    </span>
+                    <span id="license-btn-label">License</span>
+                </button>
                 <button class="tool-button settings-tool" type="button" data-action="settings">
                     <span class="tool-symbol" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"
@@ -1808,6 +1818,211 @@
                             </tr>
                         </thead>
                         <tbody id="dash-logs-body"></tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+    </dialog>
+
+    <div id="license-login-overlay" class="license-overlay" role="dialog" aria-modal="true" aria-labelledby="license-login-title" hidden>
+        <div class="license-panel">
+            <div class="license-panel-titlebar">
+                <span id="license-login-title">ZENMAILER LICENSE LOGIN</span>
+                <button id="license-login-close-btn" class="license-title-close" type="button" title="Exit ZenMailer" aria-label="Close">×</button>
+            </div>
+            <form id="license-login-form" class="license-panel-body" novalidate>
+                <label class="license-field-row">
+                    <span>User ID</span>
+                    <input id="license-user-id" class="um-input" type="text" autocomplete="username" placeholder="admin@zenmailer.local" required>
+                </label>
+                <label class="license-field-row">
+                    <span>Password</span>
+                    <input id="license-password" class="um-input" type="password" autocomplete="current-password" placeholder="Enter password" required>
+                </label>
+                <label class="license-field-row">
+                    <span>License Key</span>
+                    <input id="license-key" class="um-input" type="text" autocomplete="off" placeholder="Optional if assigned (e.g. ZEN-XXXX-XXXX-XXXX)">
+                </label>
+                <div id="license-login-error" class="um-form-error license-login-error" role="alert" hidden></div>
+                <div class="license-panel-actions">
+                    <div class="license-meta-left">
+                        <span id="license-version-label">Version: v1.0.0</span>
+                        <span id="license-device-label" class="license-device-pill">Device: —</span>
+                    </div>
+                    <button id="license-login-btn" class="button-primary license-submit-btn" type="submit">Login</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <dialog id="license-manager-dialog" class="app-dialog license-dialog">
+        <div class="dialog-header settings-dialog-header">
+            <div class="settings-header-title">
+                <span class="settings-header-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                        <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                    </svg>
+                </span>
+                <div>
+                    <h2>License &amp; Device Activation</h2>
+                    <p class="modal-subtitle">Single-machine binding, authorized users, validity &amp; audit logs</p>
+                </div>
+            </div>
+            <button class="dialog-close" type="button" data-close="license-manager-dialog" aria-label="Close">×</button>
+        </div>
+
+        <div class="um-tabs settings-tabs license-tabs" role="tablist">
+            <button class="um-tab active" type="button" role="tab" data-lic-tab="session">Active Session</button>
+            <button id="lic-tab-btn-licenses" class="um-tab" type="button" role="tab" data-lic-tab="licenses" hidden>Licenses</button>
+            <button id="lic-tab-btn-users" class="um-tab" type="button" role="tab" data-lic-tab="users" hidden>Authorized Users</button>
+            <button id="lic-tab-btn-devices" class="um-tab" type="button" role="tab" data-lic-tab="devices" hidden>Devices &amp; Logs</button>
+        </div>
+
+        <div id="license-admin-error" class="um-form-error" role="alert" hidden></div>
+
+        <div class="license-dialog-body">
+            <section id="lic-panel-session" class="lic-panel">
+                <div id="lic-session-grid" class="lic-session-grid"></div>
+                <div class="lic-session-actions">
+                    <button id="license-deactivate-btn" class="compact-action compact-action-danger" type="button">Deactivate This Device &amp; Sign Out</button>
+                </div>
+            </section>
+
+            <section id="lic-panel-licenses" class="lic-panel" hidden>
+                <form id="lic-create-form" class="lic-admin-form" novalidate>
+                    <div class="lic-form-grid">
+                        <label class="field">
+                            <span>License Key</span>
+                            <div class="lic-key-input-row">
+                                <input id="lic-new-key" class="um-input" type="text" placeholder="Auto-generated if blank">
+                                <button id="lic-gen-key-btn" class="compact-action" type="button">Generate</button>
+                            </div>
+                        </label>
+                        <label class="field">
+                            <span>Label</span>
+                            <input id="lic-new-label" class="um-input" type="text" placeholder="e.g. Sales Team Seat">
+                        </label>
+                        <label class="field">
+                            <span>Max Users</span>
+                            <input id="lic-new-max-users" class="um-input" type="number" min="1" value="1">
+                        </label>
+                        <label class="field">
+                            <span>Max Machines</span>
+                            <input id="lic-new-max-machines" class="um-input" type="number" min="1" value="1">
+                        </label>
+                        <label class="field">
+                            <span>Validity (days)</span>
+                            <input id="lic-new-validity-days" class="um-input" type="number" min="1" value="365">
+                        </label>
+                        <label class="field">
+                            <span>Explicit Expiry (optional)</span>
+                            <input id="lic-new-expires-at" class="um-input" type="date">
+                        </label>
+                    </div>
+                    <div class="lic-form-submit">
+                        <button class="button-primary" type="submit">+ Create License</button>
+                    </div>
+                </form>
+                <div class="dash-table-wrap">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>License Key</th>
+                                <th>Label</th>
+                                <th>Users</th>
+                                <th>Machines</th>
+                                <th>Expiry</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="lic-licenses-body"></tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section id="lic-panel-users" class="lic-panel" hidden>
+                <form id="lic-user-create-form" class="lic-admin-form" novalidate>
+                    <div class="lic-form-grid">
+                        <label class="field">
+                            <span>User ID / Email</span>
+                            <input id="lic-user-new-id" class="um-input" type="text" placeholder="user@company.com" required>
+                        </label>
+                        <label class="field">
+                            <span>Display Name</span>
+                            <input id="lic-user-new-name" class="um-input" type="text" placeholder="Full Name">
+                        </label>
+                        <label class="field">
+                            <span>Password (min 6 chars)</span>
+                            <input id="lic-user-new-password" class="um-input" type="password" placeholder="Initial password" required>
+                        </label>
+                        <label class="field">
+                            <span>Role</span>
+                            <select id="lic-user-new-role" class="um-input">
+                                <option value="user">User</option>
+                                <option value="admin">Admin</option>
+                            </select>
+                        </label>
+                        <label class="field">
+                            <span>Assigned License</span>
+                            <select id="lic-user-new-license" class="um-input"></select>
+                        </label>
+                    </div>
+                    <div class="lic-form-submit">
+                        <button class="button-primary" type="submit">+ Add User</button>
+                    </div>
+                </form>
+                <div class="dash-table-wrap">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>User ID</th>
+                                <th>Name</th>
+                                <th>Role</th>
+                                <th>License</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="lic-users-body"></tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section id="lic-panel-devices" class="lic-panel" hidden>
+                <h3 class="lic-section-title">Device Bindings</h3>
+                <div class="dash-table-wrap" style="margin-bottom: 14px;">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>License</th>
+                                <th>User</th>
+                                <th>Device ID</th>
+                                <th>Hostname</th>
+                                <th>Last Seen</th>
+                                <th>Status</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="lic-bindings-body"></tbody>
+                    </table>
+                </div>
+                <h3 class="lic-section-title">Recent Audit Logs</h3>
+                <div class="dash-table-wrap">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Event</th>
+                                <th>User</th>
+                                <th>License</th>
+                                <th>Device</th>
+                                <th>Details</th>
+                            </tr>
+                        </thead>
+                        <tbody id="lic-audit-body"></tbody>
                     </table>
                 </div>
             </section>

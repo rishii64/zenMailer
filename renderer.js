@@ -53,7 +53,14 @@ const state = {
         items: [],
         index: 0
     },
-    dashboardTab: 'overview'
+    dashboardTab: 'overview',
+    license: {
+        authenticated: false,
+        version: '1.0.0',
+        device: null,
+        session: null,
+        adminOverview: null
+    }
 };
 
 const elements = {
@@ -1854,6 +1861,7 @@ document.addEventListener('click', async (event) => {
                 await api.stopCampaign();
                 showMessage('Stopping after the current message…');
             }
+            if (action === 'license') await openLicenseManager();
             if (action === 'settings') openSettings();
             if (action === 'dashboard') await openDashboard();
             if (action === 'menu-file') showMessage('Use the toolbar to manage contacts and campaigns.');
@@ -4612,11 +4620,377 @@ api.onCampaignUpdate((updated) => {
     if (updated.status !== 'sending') showMessage(`Campaign ${updated.status}.`);
 });
 
-api.loadData().then((data) => {
+// --- Single-Machine License Activation & Management ---
+function applyLicenseStatusUi(status) {
+    state.license.authenticated = Boolean(status?.authenticated);
+    state.license.version = status?.version || '1.0.0';
+    state.license.device = status?.device || null;
+    state.license.session = status?.session || null;
+
+    const versionEl = document.querySelector('#license-version-label');
+    if (versionEl) versionEl.textContent = `Version: v${state.license.version}`;
+    const deviceEl = document.querySelector('#license-device-label');
+    if (deviceEl && state.license.device) {
+        deviceEl.textContent = `Device: ${state.license.device.machineId}`;
+        deviceEl.title = `${state.license.device.machineName} (${state.license.device.platform})`;
+    }
+
+    const overlay = document.querySelector('#license-login-overlay');
+    const shell = document.querySelector('.app-shell');
+    const btnLabel = document.querySelector('#license-btn-label');
+
+    if (state.license.authenticated) {
+        overlay.hidden = true;
+        if (shell) shell.inert = false;
+        if (btnLabel) btnLabel.textContent = state.license.session?.role === 'admin' ? 'License (Admin)' : 'License';
+    } else {
+        document.querySelectorAll('dialog[open]').forEach((dlg) => dlg.close());
+        overlay.hidden = false;
+        if (shell) shell.inert = true;
+        if (btnLabel) btnLabel.textContent = 'License';
+        document.querySelector('#license-password').value = '';
+        setTimeout(() => document.querySelector('#license-user-id')?.focus(), 50);
+    }
+}
+
+function showLicenseLoginError(msg) {
+    const err = document.querySelector('#license-login-error');
+    err.textContent = msg || '';
+    err.hidden = !msg;
+}
+
+function showLicenseAdminError(msg) {
+    const err = document.querySelector('#license-admin-error');
+    err.textContent = msg || '';
+    err.hidden = !msg;
+}
+
+function switchLicenseTab(tabName) {
+    ['session', 'licenses', 'users', 'devices'].forEach((t) => {
+        const panel = document.querySelector(`#lic-panel-${t}`);
+        if (panel) panel.hidden = t !== tabName;
+    });
+    document.querySelectorAll('[data-lic-tab]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.licTab === tabName);
+    });
+}
+
+function renderLicenseSessionPanel() {
+    const s = state.license.session;
+    const grid = document.querySelector('#lic-session-grid');
+    if (!grid) return;
+    if (!s) {
+        grid.innerHTML = '<div class="empty-inline visible">Not signed in.</div>';
+        return;
+    }
+    const expiryLabel = s.expiresAt
+        ? `${s.expiresAt.slice(0, 10)} (${s.daysRemaining ?? 0} day${s.daysRemaining === 1 ? '' : 's'} left)`
+        : 'Perpetual';
+    grid.innerHTML = `
+        <div class="lic-info-card"><span>Authorized User</span><strong>${escapeHtml(s.displayName)} (${escapeHtml(s.userId)})</strong></div>
+        <div class="lic-info-card"><span>Role &amp; Status</span><strong>${escapeHtml(s.role)} · ${escapeHtml(s.licenseStatus)}</strong></div>
+        <div class="lic-info-card"><span>License Key</span><strong>${escapeHtml(s.licenseKey)}</strong></div>
+        <div class="lic-info-card"><span>Expiry / Validity</span><strong>${escapeHtml(expiryLabel)}</strong></div>
+        <div class="lic-info-card"><span>Bound Device ID</span><strong>${escapeHtml(s.machineId)}</strong></div>
+        <div class="lic-info-card"><span>Hostname &amp; Platform</span><strong>${escapeHtml(s.machineName)} (${escapeHtml(s.platform)})</strong></div>
+        <div class="lic-info-card"><span>Max Users / Machines</span><strong>${s.maxUsers} user${s.maxUsers === 1 ? '' : 's'} · ${s.maxMachines} machine${s.maxMachines === 1 ? '' : 's'}</strong></div>
+        <div class="lic-info-card"><span>Last Validated</span><strong>${escapeHtml(formatDateTimeCell(s.lastHeartbeatAt))}</strong></div>
+    `;
+}
+
+function licStatusPill(status, expired = false) {
+    const clean = String(status || '').toLowerCase();
+    if (expired || clean === 'revoked' || clean === 'disabled' || clean === 'released') {
+        return `<span class="lic-pill is-bad">${escapeHtml(expired ? 'Expired' : status)}</span>`;
+    }
+    if (clean === 'suspended') {
+        return `<span class="lic-pill is-warn">${escapeHtml(status)}</span>`;
+    }
+    return `<span class="lic-pill is-ok">${escapeHtml(status || 'Active')}</span>`;
+}
+
+function licAuditPill(eventType) {
+    const ev = String(eventType || '').toLowerCase();
+    let cls = 'is-admin';
+    if (ev === 'activation' || ev === 'login') cls = 'is-ok';
+    else if (ev === 'deactivation' || ev === 'license_updated' || ev === 'user_updated') cls = 'is-warn';
+    else if (ev === 'login_failed' || ev === 'concurrent_blocked' || ev === 'device_rejected' || ev === 'expired') cls = 'is-bad';
+    return `<span class="lic-pill ${cls}">${escapeHtml(eventType)}</span>`;
+}
+
+function renderLicenseAdminPanels() {
+    const data = state.license.adminOverview;
+    if (!data) return;
+
+    const licSelect = document.querySelector('#lic-user-new-license');
+    if (licSelect) {
+        licSelect.innerHTML = (data.licenses || [])
+            .map((l) => `<option value="${escapeHtml(l.id)}">${escapeHtml(l.licenseKey)} (${l.userCount}/${l.maxUsers} users)</option>`)
+            .join('');
+    }
+
+    const licBody = document.querySelector('#lic-licenses-body');
+    if (licBody) {
+        licBody.innerHTML = (data.licenses || []).map((l) => {
+            const expiryText = l.expiresAt ? l.expiresAt.slice(0, 10) : (l.validityDays ? `${l.validityDays}d on activation` : 'Perpetual');
+            const toggleStatus = l.status === 'active' ? 'suspended' : 'active';
+            const toggleLabel = l.status === 'active' ? 'Suspend' : 'Activate';
+            const actionsHtml = l.isAdminLicense
+                ? '<span class="lic-pill is-admin" title="Administrator license cannot be suspended or revoked">Protected (Admin)</span>'
+                : `<button class="compact-action" type="button" data-lic-toggle-id="${escapeHtml(l.id)}" data-lic-toggle-status="${toggleStatus}">${toggleLabel}</button>
+                   ${l.status !== 'revoked' ? `<button class="compact-action compact-action-danger" type="button" data-lic-toggle-id="${escapeHtml(l.id)}" data-lic-toggle-status="revoked">Revoke</button>` : ''}`;
+            return `<tr>
+                <td><code>${escapeHtml(l.licenseKey)}</code></td>
+                <td>${escapeHtml(l.label || '—')}</td>
+                <td>${l.userCount} / ${l.maxUsers}</td>
+                <td>${l.activeDevices} / ${l.maxMachines}</td>
+                <td>${escapeHtml(expiryText)}${l.expired ? ' (Expired)' : ''}</td>
+                <td>${licStatusPill(l.status, l.expired)}</td>
+                <td>${actionsHtml}</td>
+            </tr>`;
+        }).join('');
+    }
+
+    const userBody = document.querySelector('#lic-users-body');
+    if (userBody) {
+        userBody.innerHTML = (data.users || []).map((u) => {
+            const nextStatus = u.status === 'active' ? 'disabled' : 'active';
+            const isSelf = u.userId === state.license.session?.userId;
+            return `<tr>
+                <td>${escapeHtml(u.userId)}</td>
+                <td>${escapeHtml(u.displayName || '—')}</td>
+                <td><span class="lic-pill ${u.role === 'admin' ? 'is-admin' : 'is-ok'}">${escapeHtml(u.role)}</span></td>
+                <td><code>${escapeHtml(u.licenseKey)}</code></td>
+                <td>${licStatusPill(u.status)}</td>
+                <td>
+                    <button class="compact-action" type="button" data-user-toggle-id="${escapeHtml(u.id)}" data-user-toggle-status="${nextStatus}" ${isSelf ? 'disabled title="Cannot disable the signed-in admin"' : ''}>${u.status === 'active' ? 'Disable' : 'Enable'}</button>
+                    <button class="compact-action" type="button" data-user-reset-pwd="${escapeHtml(u.id)}" data-user-email="${escapeHtml(u.userId)}">Reset Pwd</button>
+                </td>
+            </tr>`;
+        }).join('');
+    }
+
+    const bindBody = document.querySelector('#lic-bindings-body');
+    if (bindBody) {
+        bindBody.innerHTML = (data.bindings || []).map((b) => `<tr>
+            <td title="${escapeHtml(b.licenseKey)}"><code>${escapeHtml(b.licenseKey)}</code></td>
+            <td>${escapeHtml(b.userId)}</td>
+            <td title="${escapeHtml(b.machineId)}"><code>${escapeHtml(b.machineId)}</code></td>
+            <td>${escapeHtml(b.machineName || '—')}</td>
+            <td>${escapeHtml(formatDateTimeCell(b.lastHeartbeatAt))}</td>
+            <td>${licStatusPill(b.isActive ? 'Active' : 'Released')}</td>
+            <td>${b.isActive ? `<button class="compact-action compact-action-danger" type="button" data-release-binding="${escapeHtml(b.id)}">Release</button>` : '—'}</td>
+        </tr>`).join('') || '<tr><td colspan="7">No device bindings yet.</td></tr>';
+    }
+
+    const auditBody = document.querySelector('#lic-audit-body');
+    if (auditBody) {
+        auditBody.innerHTML = (data.auditLogs || []).map((a) => `<tr>
+            <td>${escapeHtml(formatDateTimeCell(a.created_at))}</td>
+            <td>${licAuditPill(a.event_type)}</td>
+            <td>${escapeHtml(a.user_id || '—')}</td>
+            <td title="${escapeHtml(a.license_key || '')}">${a.license_key ? `<code>${escapeHtml(a.license_key)}</code>` : '—'}</td>
+            <td title="${escapeHtml(a.machine_id || '')}">${a.machine_id ? `<code>${escapeHtml(a.machine_id)}</code>` : '—'}</td>
+            <td title="${escapeHtml(a.details || '')}">${escapeHtml(a.details || '—')}</td>
+        </tr>`).join('') || '<tr><td colspan="6">No audit entries yet.</td></tr>';
+    }
+}
+
+async function refreshLicenseAdminOverview() {
+    if (state.license.session?.role !== 'admin') return;
+    state.license.adminOverview = await api.getLicenseAdminOverview();
+    renderLicenseAdminPanels();
+}
+
+async function openLicenseManager() {
+    showLicenseAdminError('');
+    const isAdmin = state.license.session?.role === 'admin';
+    document.querySelector('#lic-tab-btn-licenses').hidden = !isAdmin;
+    document.querySelector('#lic-tab-btn-users').hidden = !isAdmin;
+    document.querySelector('#lic-tab-btn-devices').hidden = !isAdmin;
+
+    switchLicenseTab('session');
+    renderLicenseSessionPanel();
+    showDialog('license-manager-dialog');
+
+    if (isAdmin) {
+        try {
+            await refreshLicenseAdminOverview();
+        } catch (error) {
+            showLicenseAdminError(error.message || 'Could not load license database.');
+        }
+    }
+}
+
+document.querySelectorAll('[data-lic-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+        showLicenseAdminError('');
+        switchLicenseTab(btn.dataset.licTab);
+    });
+});
+
+document.querySelector('#license-login-close-btn').addEventListener('click', () => {
+    void api.closeApp();
+});
+
+document.querySelector('#license-login-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showLicenseLoginError('');
+    const submitBtn = document.querySelector('#license-login-btn');
+    submitBtn.disabled = true;
+    try {
+        const status = await api.loginLicense({
+            userId: document.querySelector('#license-user-id').value.trim(),
+            password: document.querySelector('#license-password').value,
+            licenseKey: document.querySelector('#license-key').value.trim()
+        });
+        applyLicenseStatusUi(status);
+        await loadAppData();
+        showMessage(`Activated for ${status.session?.userId || 'user'}.`);
+    } catch (error) {
+        showLicenseLoginError(error.message || 'License activation failed.');
+    } finally {
+        submitBtn.disabled = false;
+    }
+});
+
+document.querySelector('#license-deactivate-btn').addEventListener('click', async () => {
+    if (!window.confirm('Deactivate this license on this device and sign out? Another authorized machine will then be able to activate it.')) {
+        return;
+    }
+    try {
+        const status = await api.deactivateLicense();
+        applyLicenseStatusUi(status);
+        showMessage('Device deactivated successfully.');
+    } catch (error) {
+        showLicenseAdminError(error.message || 'Could not deactivate device.');
+    }
+});
+
+document.querySelector('#lic-gen-key-btn').addEventListener('click', async () => {
+    try {
+        const res = await api.generateLicenseKey();
+        document.querySelector('#lic-new-key').value = res.licenseKey || '';
+    } catch (error) {
+        showLicenseAdminError(error.message || 'Could not generate license key.');
+    }
+});
+
+document.querySelector('#lic-create-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showLicenseAdminError('');
+    try {
+        await api.createLicense({
+            licenseKey: document.querySelector('#lic-new-key').value.trim(),
+            label: document.querySelector('#lic-new-label').value.trim(),
+            maxUsers: Number(document.querySelector('#lic-new-max-users').value) || 1,
+            maxMachines: Number(document.querySelector('#lic-new-max-machines').value) || 1,
+            validityDays: document.querySelector('#lic-new-validity-days').value ? Number(document.querySelector('#lic-new-validity-days').value) : null,
+            expiresAt: document.querySelector('#lic-new-expires-at').value || null
+        });
+        event.target.reset();
+        document.querySelector('#lic-new-max-users').value = '1';
+        document.querySelector('#lic-new-max-machines').value = '1';
+        document.querySelector('#lic-new-validity-days').value = '365';
+        await refreshLicenseAdminOverview();
+        showMessage('License created.');
+    } catch (error) {
+        showLicenseAdminError(error.message || 'Could not create license.');
+    }
+});
+
+document.querySelector('#lic-user-create-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showLicenseAdminError('');
+    try {
+        await api.createLicenseUser({
+            userId: document.querySelector('#lic-user-new-id').value.trim(),
+            displayName: document.querySelector('#lic-user-new-name').value.trim(),
+            password: document.querySelector('#lic-user-new-password').value,
+            role: document.querySelector('#lic-user-new-role').value,
+            licenseId: document.querySelector('#lic-user-new-license').value
+        });
+        event.target.reset();
+        await refreshLicenseAdminOverview();
+        showMessage('Authorized user added.');
+    } catch (error) {
+        showLicenseAdminError(error.message || 'Could not add user.');
+    }
+});
+
+document.querySelector('#license-manager-dialog').addEventListener('click', async (event) => {
+    const licBtn = event.target.closest('[data-lic-toggle-id]');
+    if (licBtn) {
+        try {
+            await api.updateLicense({ id: licBtn.dataset.licToggleId, status: licBtn.dataset.licToggleStatus });
+            await refreshLicenseAdminOverview();
+            showMessage(`License status updated to ${licBtn.dataset.licToggleStatus}.`);
+        } catch (error) {
+            showLicenseAdminError(error.message || 'Could not update license.');
+        }
+        return;
+    }
+
+    const userToggle = event.target.closest('[data-user-toggle-id]');
+    if (userToggle) {
+        try {
+            await api.updateLicenseUser({ id: userToggle.dataset.userToggleId, status: userToggle.dataset.userToggleStatus });
+            await refreshLicenseAdminOverview();
+            showMessage(`User updated to ${userToggle.dataset.userToggleStatus}.`);
+        } catch (error) {
+            showLicenseAdminError(error.message || 'Could not update user.');
+        }
+        return;
+    }
+
+    const resetBtn = event.target.closest('[data-user-reset-pwd]');
+    if (resetBtn) {
+        const nextPwd = window.prompt(`Enter a new password (min 6 characters) for ${resetBtn.dataset.userEmail}:`);
+        if (!nextPwd) return;
+        try {
+            await api.updateLicenseUser({ id: resetBtn.dataset.userResetPwd, password: nextPwd });
+            await refreshLicenseAdminOverview();
+            showMessage('Password updated.');
+        } catch (error) {
+            showLicenseAdminError(error.message || 'Could not reset password.');
+        }
+        return;
+    }
+
+    const relBtn = event.target.closest('[data-release-binding]');
+    if (relBtn) {
+        if (!window.confirm('Release this device binding? That machine will be signed out immediately.')) return;
+        try {
+            await api.releaseLicenseDevice(relBtn.dataset.releaseBinding);
+            await refreshLicenseAdminOverview();
+            showMessage('Device binding released.');
+        } catch (error) {
+            showLicenseAdminError(error.message || 'Could not release device.');
+        }
+    }
+});
+
+async function loadAppData() {
+    const data = await api.loadData();
     state.contacts = data.contacts || [];
     state.campaigns = data.campaigns || [];
     state.categories = data.categories || [];
     state.settings = data.settings || {};
     state.selectedCampaignId = state.campaigns[0]?.id || null;
     renderAll();
-}).catch(displayError);
+}
+
+api.onLicenseStatusChanged((status) => {
+    applyLicenseStatusUi(status);
+});
+
+api.getLicenseStatus()
+    .then(async (status) => {
+        applyLicenseStatusUi(status);
+        if (status.authenticated) {
+            await loadAppData();
+        }
+    })
+    .catch((err) => {
+        showLicenseLoginError(err.message || 'Could not initialize licensing.');
+    });

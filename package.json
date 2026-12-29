@@ -38,7 +38,9 @@
       "renderer.js",
       "domain.js",
       "importers.js",
+      "license.js",
       "index.html",
+      "login.html",
       "styles.css",
       "package.json"
     ],

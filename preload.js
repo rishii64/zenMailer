@@ -1,6 +1,22 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('zenMailer', {
+    getLicenseStatus: () => ipcRenderer.invoke('license:get-status'),
+    loginLicense: (payload) => ipcRenderer.invoke('license:login', payload),
+    deactivateLicense: () => ipcRenderer.invoke('license:deactivate'),
+    closeApp: () => ipcRenderer.invoke('license:close-app'),
+    getLicenseAdminOverview: () => ipcRenderer.invoke('license:admin-overview'),
+    generateLicenseKey: () => ipcRenderer.invoke('license:admin-generate-key'),
+    createLicense: (payload) => ipcRenderer.invoke('license:admin-create-license', payload),
+    updateLicense: (payload) => ipcRenderer.invoke('license:admin-update-license', payload),
+    createLicenseUser: (payload) => ipcRenderer.invoke('license:admin-create-user', payload),
+    updateLicenseUser: (payload) => ipcRenderer.invoke('license:admin-update-user', payload),
+    releaseLicenseDevice: (bindingId) => ipcRenderer.invoke('license:admin-release-device', bindingId),
+    onLicenseStatusChanged: (callback) => {
+        const listener = (_event, data) => callback(data);
+        ipcRenderer.on('license:status-changed', listener);
+        return () => ipcRenderer.removeListener('license:status-changed', listener);
+    },
     loadData: () => ipcRenderer.invoke('app:load-data'),
     createCategory: (name) => ipcRenderer.invoke('categories:create', name),
     renameCategory: (payload) => ipcRenderer.invoke('categories:rename', payload),

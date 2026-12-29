@@ -39,9 +39,18 @@ const {
     validateAttachments
 } = require('./domain');
 const { buildXlsxBuffer, decodeTextBuffer, parseDelimitedText, parseDocxBuffer, parseExcelBuffer } = require('./importers');
+const { LicenseManager, generateLicenseKey, getDeviceInfo } = require('./license');
+const pkgInfo = require('./package.json');
 
 let mainWindow;
+let loginWindow;
 let storePath;
+let licenseDbPath;
+let sessionFilePath;
+let licenseManager = null;
+let activeSessionToken = '';
+let activeLicenseSession = null;
+let licenseHeartbeatTimer = null;
 let store = { contacts: [], campaigns: [], settings: {}, deliveryLogs: [], categories: [] };
 let activeCampaign = null;
 let trackingServer = null;
@@ -1120,7 +1129,210 @@ function allKnownCategories() {
     return mergeCategoryLists(store.categories, store.contacts, store.campaigns);
 }
 
+async function saveEncryptedSessionToken(token) {
+    if (!sessionFilePath) return;
+    if (!token) {
+        await fs.rm(sessionFilePath, { force: true }).catch(() => {});
+        return;
+    }
+    if (await safeStorage.isAsyncEncryptionAvailable()) {
+        const encrypted = await safeStorage.encryptStringAsync(token);
+        await fs.writeFile(sessionFilePath, JSON.stringify({ tokenEncrypted: encrypted.toString('base64') }, null, 2), 'utf8');
+    } else {
+        await fs.writeFile(sessionFilePath, JSON.stringify({ tokenPlain: token }, null, 2), 'utf8');
+    }
+}
+
+async function loadSavedSessionToken() {
+    if (!sessionFilePath) return '';
+    try {
+        const raw = JSON.parse(await fs.readFile(sessionFilePath, 'utf8'));
+        if (raw.tokenEncrypted && (await safeStorage.isAsyncEncryptionAvailable())) {
+            const { result } = await safeStorage.decryptStringAsync(Buffer.from(raw.tokenEncrypted, 'base64'));
+            return result || '';
+        }
+        return String(raw.tokenPlain || '');
+    } catch (_err) {
+        return '';
+    }
+}
+
+function publicLicenseStatus() {
+    return {
+        authenticated: Boolean(activeLicenseSession),
+        version: pkgInfo.version || '1.0.0',
+        device: getDeviceInfo(),
+        session: activeLicenseSession
+    };
+}
+
+function emitLicenseStatusChanged() {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('license:status-changed', publicLicenseStatus());
+    }
+    if (!activeLicenseSession && !loginWindow) {
+        void showAuthRequiredWindow();
+    }
+}
+
+function requireLicenseSession() {
+    if (!licenseManager || !activeSessionToken) {
+        throw new Error('License activation required. Please sign in first.');
+    }
+    const check = licenseManager.validateSession({ sessionToken: activeSessionToken });
+    if (!check.valid) {
+        activeSessionToken = '';
+        activeLicenseSession = null;
+        void saveEncryptedSessionToken('');
+        emitLicenseStatusChanged();
+        throw new Error(check.reason || 'License session expired. Please sign in again.');
+    }
+    activeLicenseSession = check.session;
+    return check.session;
+}
+
+function requireAdminLicenseSession() {
+    const session = requireLicenseSession();
+    if (session.role !== 'admin') {
+        throw new Error('Administrator privileges are required to manage licenses and users.');
+    }
+    return session;
+}
+
+function startLicenseHeartbeat() {
+    if (licenseHeartbeatTimer) clearInterval(licenseHeartbeatTimer);
+    licenseHeartbeatTimer = setInterval(() => {
+        if (!activeSessionToken || !licenseManager) return;
+        const check = licenseManager.validateSession({ sessionToken: activeSessionToken });
+        if (!check.valid) {
+            activeSessionToken = '';
+            activeLicenseSession = null;
+            void saveEncryptedSessionToken('');
+            emitLicenseStatusChanged();
+        } else {
+            activeLicenseSession = check.session;
+        }
+    }, 60000);
+}
+
 function registerIpcHandlers() {
+    const rawHandle = ipcMain.handle.bind(ipcMain);
+
+    rawHandle('license:get-status', () => {
+        if (activeSessionToken && licenseManager) {
+            const check = licenseManager.validateSession({ sessionToken: activeSessionToken });
+            if (check.valid) {
+                activeLicenseSession = check.session;
+            } else {
+                activeSessionToken = '';
+                activeLicenseSession = null;
+                void saveEncryptedSessionToken('');
+            }
+        }
+        return publicLicenseStatus();
+    });
+
+    rawHandle('license:login', async (_event, payload = {}) => {
+        const res = licenseManager.activateAndLogin({
+            userId: payload.userId,
+            password: payload.password,
+            licenseKey: payload.licenseKey || ''
+        });
+        activeSessionToken = res.sessionToken;
+        activeLicenseSession = res.session;
+        await saveEncryptedSessionToken(res.sessionToken);
+        await transitionToMainWindow();
+        emitLicenseStatusChanged();
+        return publicLicenseStatus();
+    });
+
+    rawHandle('license:deactivate', async () => {
+        if (activeCampaign) {
+            throw new Error('Stop the running campaign before deactivating this license.');
+        }
+        if (activeSessionToken && licenseManager) {
+            licenseManager.deactivateSession({ sessionToken: activeSessionToken });
+        }
+        activeSessionToken = '';
+        activeLicenseSession = null;
+        await saveEncryptedSessionToken('');
+        await showAuthRequiredWindow();
+        return publicLicenseStatus();
+    });
+
+    rawHandle('license:close-app', () => {
+        app.quit();
+    });
+
+    rawHandle('license:admin-overview', () => {
+        requireAdminLicenseSession();
+        return {
+            licenses: licenseManager.listLicenses(),
+            users: licenseManager.listUsers(),
+            bindings: licenseManager.listBindings(),
+            auditLogs: licenseManager.listAuditLogs(100)
+        };
+    });
+
+    rawHandle('license:admin-generate-key', () => {
+        requireAdminLicenseSession();
+        return { licenseKey: generateLicenseKey() };
+    });
+
+    rawHandle('license:admin-create-license', (_event, payload = {}) => {
+        requireAdminLicenseSession();
+        return licenseManager.createLicense(payload);
+    });
+
+    rawHandle('license:admin-update-license', (_event, payload = {}) => {
+        requireAdminLicenseSession();
+        const updated = licenseManager.updateLicense(payload);
+        if (updated.status !== 'active' && activeLicenseSession?.licenseId === updated.id) {
+            activeSessionToken = '';
+            activeLicenseSession = null;
+            void saveEncryptedSessionToken('');
+            emitLicenseStatusChanged();
+        }
+        return updated;
+    });
+
+    rawHandle('license:admin-create-user', (_event, payload = {}) => {
+        requireAdminLicenseSession();
+        return licenseManager.createUser(payload);
+    });
+
+    rawHandle('license:admin-update-user', (_event, payload = {}) => {
+        requireAdminLicenseSession();
+        const updated = licenseManager.updateUser(payload);
+        if (updated.status !== 'active' && activeLicenseSession?.userRecordId === updated.id) {
+            activeSessionToken = '';
+            activeLicenseSession = null;
+            void saveEncryptedSessionToken('');
+            emitLicenseStatusChanged();
+        }
+        return updated;
+    });
+
+    rawHandle('license:admin-release-device', (_event, bindingId) => {
+        requireAdminLicenseSession();
+        const res = licenseManager.forceDeactivateBinding(bindingId);
+        if (activeLicenseSession?.bindingId === bindingId) {
+            activeSessionToken = '';
+            activeLicenseSession = null;
+            void saveEncryptedSessionToken('');
+            emitLicenseStatusChanged();
+        }
+        return res;
+    });
+
+    const handleProtected = (channel, handler) => rawHandle(channel, async (event, ...args) => {
+        requireLicenseSession();
+        return handler(event, ...args);
+    });
+
+    // Gate every subsequent application IPC handler behind a valid license session.
+    ipcMain.handle = handleProtected;
+
     ipcMain.handle('app:load-data', () => ({
         contacts: store.contacts,
         campaigns: store.campaigns,
@@ -2327,14 +2539,54 @@ function registerIpcHandlers() {
             transporter.close();
         }
     });
+
+    ipcMain.handle = rawHandle;
+}
+
+async function createLoginWindow() {
+    if (loginWindow && !loginWindow.isDestroyed()) {
+        loginWindow.focus();
+        return;
+    }
+    loginWindow = new BrowserWindow({
+        width: 460,
+        height: 315,
+        frame: false,
+        resizable: false,
+        minimizable: false,
+        maximizable: false,
+        center: true,
+        show: false,
+        title: 'ZenMailer License Login',
+        backgroundColor: '#f9fbfe',
+        webPreferences: {
+            preload: path.join(__dirname, 'preload.js'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true
+        }
+    });
+    loginWindow.on('closed', () => {
+        loginWindow = null;
+    });
+    await loginWindow.loadFile('login.html');
+    if (loginWindow && !loginWindow.isDestroyed()) {
+        loginWindow.show();
+    }
 }
 
 async function createWindow() {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+        mainWindow.focus();
+        return;
+    }
     mainWindow = new BrowserWindow({
         width: 1360,
         height: 860,
         minWidth: 860,
         minHeight: 620,
+        show: false,
         backgroundColor: '#f3f4f1',
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
@@ -2343,7 +2595,29 @@ async function createWindow() {
             sandbox: true
         }
     });
+    mainWindow.on('closed', () => {
+        mainWindow = null;
+    });
     await mainWindow.loadFile('index.html');
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+    }
+}
+
+async function transitionToMainWindow() {
+    await createWindow();
+    if (loginWindow && !loginWindow.isDestroyed()) {
+        loginWindow.close();
+        loginWindow = null;
+    }
+}
+
+async function showAuthRequiredWindow() {
+    await createLoginWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.close();
+        mainWindow = null;
+    }
 }
 
 async function recordOpenEvent(trackingId) {
@@ -2423,26 +2697,70 @@ function startTrackingServer() {
     });
 }
 
-app.whenReady().then(async () => {
-    storePath = path.join(app.getPath('userData'), 'zenmailer-data.json');
-    try {
-        const saved = JSON.parse(await fs.readFile(storePath, 'utf8'));
-        store = { ...store, ...saved };
-        if (!Array.isArray(store.deliveryLogs)) store.deliveryLogs = [];
-        if (!Array.isArray(store.categories)) store.categories = [];
-    } catch (error) {
-        if (error.code !== 'ENOENT') console.error('Could not read local app data:', error);
-    }
-    await startTrackingServer();
-    registerIpcHandlers();
-    await createWindow();
-    app.on('activate', () => {
-        if (BrowserWindow.getAllWindows().length === 0) void createWindow();
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+    app.quit();
+} else {
+    app.on('second-instance', () => {
+        const target = (mainWindow && !mainWindow.isDestroyed())
+            ? mainWindow
+            : ((loginWindow && !loginWindow.isDestroyed()) ? loginWindow : null);
+        if (target) {
+            if (target.isMinimized()) target.restore();
+            target.focus();
+        }
     });
-});
+
+    app.whenReady().then(async () => {
+        const userDataDir = app.getPath('userData');
+        storePath = path.join(userDataDir, 'zenmailer-data.json');
+        licenseDbPath = path.join(userDataDir, 'zenmailer-licenses.db');
+        sessionFilePath = path.join(userDataDir, 'zenmailer-session.json');
+
+        licenseManager = new LicenseManager(licenseDbPath);
+        const savedToken = await loadSavedSessionToken();
+        if (savedToken) {
+            const check = licenseManager.validateSession({ sessionToken: savedToken });
+            if (check.valid) {
+                activeSessionToken = savedToken;
+                activeLicenseSession = check.session;
+            } else {
+                await saveEncryptedSessionToken('');
+            }
+        }
+
+        try {
+            const saved = JSON.parse(await fs.readFile(storePath, 'utf8'));
+            store = { ...store, ...saved };
+            if (!Array.isArray(store.deliveryLogs)) store.deliveryLogs = [];
+            if (!Array.isArray(store.categories)) store.categories = [];
+        } catch (error) {
+            if (error.code !== 'ENOENT') console.error('Could not read local app data:', error);
+        }
+        await startTrackingServer();
+        registerIpcHandlers();
+        startLicenseHeartbeat();
+        if (activeLicenseSession) {
+            await createWindow();
+        } else {
+            await createLoginWindow();
+        }
+        app.on('activate', () => {
+            if (BrowserWindow.getAllWindows().length === 0) {
+                if (activeLicenseSession) void createWindow();
+                else void createLoginWindow();
+            }
+        });
+    });
+}
 
 app.on('before-quit', () => {
+    if (licenseHeartbeatTimer) {
+        clearInterval(licenseHeartbeatTimer);
+        licenseHeartbeatTimer = null;
+    }
     trackingServer?.close();
+    licenseManager?.close();
 });
 
 app.on('window-all-closed', () => {

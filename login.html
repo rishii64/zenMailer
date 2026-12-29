@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light dark">
+    <title>ZenMailer License Login</title>
+    <link rel="stylesheet" href="styles.css">
+    <style>
+        html,
+        body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            min-width: 0 !important;
+            min-height: 0 !important;
+            overflow: hidden;
+            background: var(--bg-surface);
+        }
+
+        .login-win {
+            display: flex;
+            flex-direction: column;
+            width: 100%;
+            height: 100%;
+            border: 1px solid var(--border-strong);
+            background: var(--bg-surface);
+        }
+
+        .license-panel-titlebar {
+            -webkit-app-region: drag;
+            user-select: none;
+        }
+
+        .license-title-close {
+            -webkit-app-region: no-drag;
+        }
+
+        .license-panel-body {
+            flex: 1;
+            justify-content: center;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="login-win">
+        <div class="license-panel-titlebar">
+            <span>ZENMAILER LICENSE LOGIN</span>
+            <button id="login-close-btn" class="license-title-close" type="button" title="Exit ZenMailer" aria-label="Close">×</button>
+        </div>
+        <form id="login-form" class="license-panel-body" novalidate>
+            <label class="license-field-row">
+                <span>User ID</span>
+                <input id="login-user-id" class="um-input" type="text" autocomplete="username" placeholder="admin@zenmailer.local" required>
+            </label>
+            <label class="license-field-row">
+                <span>Password</span>
+                <input id="login-password" class="um-input" type="password" autocomplete="current-password" placeholder="Enter password" required>
+            </label>
+            <label class="license-field-row">
+                <span>License Key</span>
+                <input id="login-license-key" class="um-input" type="text" autocomplete="off" placeholder="Optional if assigned (ZEN-XXXX-XXXX-XXXX)">
+            </label>
+            <div id="login-error" class="um-form-error license-login-error" role="alert" hidden></div>
+            <div class="license-panel-actions">
+                <div class="license-meta-left">
+                    <span id="login-version">Version: v1.0.0</span>
+                    <span id="login-device" class="license-device-pill">Device: —</span>
+                </div>
+                <button id="login-submit-btn" class="button-primary license-submit-btn" type="submit">Login</button>
+            </div>
+        </form>
+    </div>
+
+    <script>
+        (function () {
+            try {
+                const stored = localStorage.getItem('zenmailer-theme');
+                const resolved = stored === 'dark' || stored === 'light'
+                    ? stored
+                    : (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+                document.documentElement.dataset.theme = resolved;
+            } catch (_err) {
+                document.documentElement.dataset.theme = 'light';
+            }
+
+            const api = window.zenMailer;
+            const form = document.querySelector('#login-form');
+            const userInput = document.querySelector('#login-user-id');
+            const passInput = document.querySelector('#login-password');
+            const keyInput = document.querySelector('#login-license-key');
+            const errBox = document.querySelector('#login-error');
+            const submitBtn = document.querySelector('#login-submit-btn');
+            const versionEl = document.querySelector('#login-version');
+            const deviceEl = document.querySelector('#login-device');
+
+            function showError(msg) {
+                errBox.textContent = msg || '';
+                errBox.hidden = !msg;
+            }
+
+            document.querySelector('#login-close-btn').addEventListener('click', () => {
+                void api.closeApp();
+            });
+
+            form.addEventListener('submit', async (event) => {
+                event.preventDefault();
+                showError('');
+                submitBtn.disabled = true;
+                submitBtn.textContent = 'Verifying…';
+                try {
+                    await api.loginLicense({
+                        userId: userInput.value.trim(),
+                        password: passInput.value,
+                        licenseKey: keyInput.value.trim()
+                    });
+                } catch (err) {
+                    showError(err?.message || 'License activation failed.');
+                    passInput.focus();
+                } finally {
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = 'Login';
+                }
+            });
+
+            api.getLicenseStatus()
+                .then((status) => {
+                    if (status?.version) versionEl.textContent = `Version: v${status.version}`;
+                    if (status?.device) {
+                        deviceEl.textContent = `Device: ${status.device.machineId}`;
+                        deviceEl.title = `${status.device.machineName} (${status.device.platform})`;
+                    }
+                    userInput.focus();
+                })
+                .catch((err) => {
+                    showError(err?.message || 'Could not initialize licensing.');
+                });
+        })();
+    </script>
+</body>
+
+</html>
