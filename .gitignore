@@ -19,6 +19,7 @@ pnpm-debug.log*
 .env
 .env.local
 .env.*.local
+samples/*-mail-api_config.json
 
 # Test & coverage output
 coverage/
