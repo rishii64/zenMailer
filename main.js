@@ -39,31 +39,215 @@ const {
     validateAttachments
 } = require('./domain');
 const { buildXlsxBuffer, decodeTextBuffer, parseDelimitedText, parseDocxBuffer, parseExcelBuffer } = require('./importers');
-const { LicenseManager, generateLicenseKey, getDeviceInfo } = require('./license');
+const { generateLicenseKey, getDeviceInfo, redactSecrets } = require('./license-common');
+const { connectMongooseLicenseStore } = require('./license-models');
+const { LicenseService } = require('./license-service');
+const { SHARED_WORKSPACE_KEY, createMongooseAppDataStore } = require('./app-data-models');
 const pkgInfo = require('./package.json');
 
 let mainWindow;
 let loginWindow;
 let storePath;
-let licenseDbPath;
 let sessionFilePath;
-let licenseManager = null;
+let dbConnection = null;
+let dbInitPromise = null;
+let licenseService = null;
+let appDataStore = null;
 let activeSessionToken = '';
 let activeLicenseSession = null;
+let lastLicenseValidatedAt = 0;
+let consecutiveLicenseNetErrors = 0;
 let licenseHeartbeatTimer = null;
 let store = { contacts: [], campaigns: [], settings: {}, deliveryLogs: [], categories: [] };
 let activeCampaign = null;
 let trackingServer = null;
 let trackingServerPort = 0;
 let globalSenderNameCursor = 0;
+let remoteSyncedLicenseId = '';
+let remoteSyncQueue = Promise.resolve();
+let syncedHashes = { contacts: '', campaigns: '', categories: '', settings: '', deliveryLogs: '' };
 const pendingOAuthSecrets = new Map();
 const TRACKING_PIXEL_GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
 
-async function persistStore() {
+function hashSection(value) {
+    return crypto.createHash('sha1').update(JSON.stringify(value ?? null)).digest('hex');
+}
+
+function refreshSyncedHashes() {
+    syncedHashes = {
+        contacts: hashSection(store.contacts),
+        campaigns: hashSection(store.campaigns),
+        categories: hashSection(store.categories),
+        settings: hashSection(store.settings),
+        deliveryLogs: hashSection(store.deliveryLogs)
+    };
+}
+
+function resetSyncedHashes() {
+    syncedHashes = { contacts: '', campaigns: '', categories: '', settings: '', deliveryLogs: '' };
+}
+
+function loadMainEnvFiles() {
+    if (process.env.MONGODB_URI || process.env.MONGO_URL) return;
+    const candidates = [
+        path.join(__dirname, '.env'),
+        path.join(path.dirname(process.execPath), '.env'),
+        app.isReady() ? path.join(app.getPath('userData'), '.env') : ''
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+        try {
+            if (typeof process.loadEnvFile === 'function') {
+                process.loadEnvFile(candidate);
+            }
+            if (process.env.MONGODB_URI || process.env.MONGO_URL) return;
+        } catch (_err) {
+            // Try next .env location
+        }
+    }
+}
+
+async function ensureDatabaseReady() {
+    if (dbConnection && dbConnection.store?.isReady() && licenseService && appDataStore) {
+        return { licenseService, appDataStore };
+    }
+    if (dbInitPromise) return dbInitPromise;
+
+    dbInitPromise = (async () => {
+        loadMainEnvFiles();
+        const mongoUri = String(process.env.MONGODB_URI || process.env.MONGO_URL || '').trim();
+        if (!mongoUri) {
+            throw new Error('Database configuration is missing (set MONGODB_URI in .env or environment variables).');
+        }
+        try {
+            if (dbConnection) {
+                await dbConnection.close().catch(() => {});
+                dbConnection = null;
+            }
+            dbConnection = await connectMongooseLicenseStore(mongoUri);
+            appDataStore = createMongooseAppDataStore(dbConnection.connection);
+            await appDataStore.syncIndexes();
+            licenseService = new LicenseService(dbConnection.store);
+            if (process.env.SEED_DEFAULT_ADMIN !== 'false') {
+                await licenseService.seedDefaultsIfEmpty({
+                    licenseKey: process.env.DEFAULT_LICENSE_KEY,
+                    adminUserId: process.env.DEFAULT_ADMIN_USER_ID,
+                    adminPassword: process.env.DEFAULT_ADMIN_PASSWORD
+                });
+            }
+            return { licenseService, appDataStore };
+        } catch (err) {
+            throw new Error(redactSecrets(err?.message || 'Could not connect to MongoDB database.'));
+        } finally {
+            dbInitPromise = null;
+        }
+    })();
+
+    return dbInitPromise;
+}
+
+function enqueueRemoteSave(payload, throwOnError = true) {
+    if (!activeSessionToken || !appDataStore) return Promise.resolve();
+    const run = remoteSyncQueue.then(async () => {
+        if (!activeSessionToken || !appDataStore) return;
+        await ensureDatabaseReady();
+        await appDataStore.saveWorkspace(SHARED_WORKSPACE_KEY, payload);
+    });
+    remoteSyncQueue = run.catch(() => {});
+    return throwOnError ? run : run.catch((err) => {
+        console.error('MongoDB sync error:', redactSecrets(err?.message || 'Sync failed'));
+    });
+}
+
+async function loadRemoteAppData() {
+    if (!activeSessionToken || !activeLicenseSession) return;
+    await ensureDatabaseReady();
+    const remote = await appDataStore.getWorkspace(SHARED_WORKSPACE_KEY);
+    const localHasData = Boolean(
+        (Array.isArray(store.contacts) && store.contacts.length > 0)
+        || (Array.isArray(store.campaigns) && store.campaigns.length > 0)
+        || (Array.isArray(store.categories) && store.categories.length > 0)
+        || (Array.isArray(store.deliveryLogs) && store.deliveryLogs.length > 0)
+        || (store.settings && Object.keys(store.settings).length > 0)
+    );
+
+    if (remote && remote.hasData) {
+        store = {
+            contacts: Array.isArray(remote.contacts) ? remote.contacts : [],
+            campaigns: Array.isArray(remote.campaigns) ? remote.campaigns : [],
+            categories: Array.isArray(remote.categories) ? remote.categories : [],
+            settings: remote.settings && typeof remote.settings === 'object' ? remote.settings : (store.settings || {}),
+            deliveryLogs: Array.isArray(remote.deliveryLogs) ? remote.deliveryLogs : []
+        };
+        if (storePath) {
+            await fs.writeFile(storePath, JSON.stringify(store, null, 2), 'utf8').catch(() => {});
+        }
+        refreshSyncedHashes();
+    } else if (localHasData) {
+        await enqueueRemoteSave({
+            contacts: store.contacts || [],
+            campaigns: store.campaigns || [],
+            categories: store.categories || [],
+            settings: store.settings || {},
+            deliveryLogs: store.deliveryLogs || []
+        }, true);
+        refreshSyncedHashes();
+    } else {
+        refreshSyncedHashes();
+    }
+    remoteSyncedLicenseId = activeLicenseSession.licenseId || '';
+}
+
+async function persistStore(hints = {}) {
     if (Array.isArray(store.deliveryLogs) && store.deliveryLogs.length > 50000) {
         store.deliveryLogs = store.deliveryLogs.slice(-50000);
     }
-    await fs.writeFile(storePath, JSON.stringify(store, null, 2), 'utf8');
+    if (storePath) {
+        await fs.writeFile(storePath, JSON.stringify(store, null, 2), 'utf8');
+    }
+    if (!activeSessionToken || !appDataStore) return;
+
+    if (hints.explicitOnly) {
+        const delta = {};
+        if (Array.isArray(hints.upsertCampaigns) && hints.upsertCampaigns.length > 0) {
+            delta.upsertCampaigns = hints.upsertCampaigns;
+            syncedHashes.campaigns = '';
+        }
+        if (Array.isArray(hints.appendLogs) && hints.appendLogs.length > 0) {
+            delta.appendLogs = hints.appendLogs;
+            syncedHashes.deliveryLogs = '';
+        }
+        if (Array.isArray(hints.upsertLogs) && hints.upsertLogs.length > 0) {
+            delta.upsertLogs = hints.upsertLogs;
+            syncedHashes.deliveryLogs = '';
+        }
+        if (hints.includeSettings) {
+            delta.settings = store.settings;
+            syncedHashes.settings = hashSection(store.settings);
+        }
+        if (Object.keys(delta).length > 0) {
+            await enqueueRemoteSave(delta, hints.throwOnRemoteError === true);
+        }
+        return;
+    }
+
+    const nextHashes = {
+        contacts: hashSection(store.contacts),
+        campaigns: hashSection(store.campaigns),
+        categories: hashSection(store.categories),
+        settings: hashSection(store.settings),
+        deliveryLogs: hashSection(store.deliveryLogs)
+    };
+    const payload = {};
+    if (nextHashes.contacts !== syncedHashes.contacts) payload.contacts = store.contacts;
+    if (nextHashes.campaigns !== syncedHashes.campaigns) payload.campaigns = store.campaigns;
+    if (nextHashes.categories !== syncedHashes.categories) payload.categories = store.categories;
+    if (nextHashes.settings !== syncedHashes.settings) payload.settings = store.settings;
+    if (nextHashes.deliveryLogs !== syncedHashes.deliveryLogs) payload.deliveryLogs = store.deliveryLogs;
+
+    if (Object.keys(payload).length > 0) {
+        await enqueueRemoteSave(payload, hints.throwOnRemoteError !== false);
+        syncedHashes = nextHashes;
+    }
 }
 
 const FREE_SMTP_PRESETS = [
@@ -1044,7 +1228,7 @@ async function runCampaignBatch(campaigns) {
                 };
                 cState.outcomes.push(enrichedResult);
                 if (!Array.isArray(store.deliveryLogs)) store.deliveryLogs = [];
-                store.deliveryLogs.push({
+                const logEntry = {
                     id: enrichedResult.trackingId || crypto.randomUUID(),
                     trackingId: enrichedResult.trackingId || '',
                     timestamp: nowIso,
@@ -1060,7 +1244,8 @@ async function runCampaignBatch(campaigns) {
                     opened: false,
                     openedAt: '',
                     openedCount: 0
-                });
+                };
+                store.deliveryLogs.push(logEntry);
 
                 if (enrichedResult.status === 'failed') cState.consecutiveFailures += 1;
                 else cState.consecutiveFailures = 0;
@@ -1079,7 +1264,12 @@ async function runCampaignBatch(campaigns) {
                     itemCampaign.status = 'finished';
                     itemCampaign.finishedAt = nowIso;
                 }
-                await persistStore();
+                await persistStore({
+                    explicitOnly: true,
+                    upsertCampaigns: [itemCampaign],
+                    appendLogs: [logEntry],
+                    includeSettings: true
+                });
                 emitCampaignUpdate(itemCampaign);
             }
         });
@@ -1161,6 +1351,7 @@ function publicLicenseStatus() {
     return {
         authenticated: Boolean(activeLicenseSession),
         version: pkgInfo.version || '1.0.0',
+        dbConnected: Boolean(dbConnection?.store?.isReady()),
         device: getDeviceInfo(),
         session: activeLicenseSession
     };
@@ -1175,42 +1366,77 @@ function emitLicenseStatusChanged() {
     }
 }
 
-function requireLicenseSession() {
-    if (!licenseManager || !activeSessionToken) {
-        throw new Error('License activation required. Please sign in first.');
+async function requireLicenseSession(forceRefresh = false) {
+    if (!activeSessionToken) {
+        throw new Error('License activation required. Please enter a valid License Key.');
     }
-    const check = licenseManager.validateSession({ sessionToken: activeSessionToken });
-    if (!check.valid) {
-        activeSessionToken = '';
-        activeLicenseSession = null;
-        void saveEncryptedSessionToken('');
-        emitLicenseStatusChanged();
-        throw new Error(check.reason || 'License session expired. Please sign in again.');
+    const now = Date.now();
+    if (!forceRefresh && activeLicenseSession && now - lastLicenseValidatedAt < 15000) {
+        return activeLicenseSession;
     }
-    activeLicenseSession = check.session;
-    return check.session;
+
+    try {
+        await ensureDatabaseReady();
+        const check = await licenseService.validateSession({ sessionToken: activeSessionToken });
+        if (!check.valid) {
+            activeSessionToken = '';
+            activeLicenseSession = null;
+            lastLicenseValidatedAt = 0;
+            remoteSyncedLicenseId = '';
+            resetSyncedHashes();
+            await saveEncryptedSessionToken('');
+            emitLicenseStatusChanged();
+            throw new Error(check.reason || 'License session expired. Please sign in again.');
+        }
+        consecutiveLicenseNetErrors = 0;
+        activeLicenseSession = check.session;
+        lastLicenseValidatedAt = Date.now();
+        return check.session;
+    } catch (err) {
+        const msg = redactSecrets(err?.message || 'Database validation failed.');
+        if (!forceRefresh && activeLicenseSession && consecutiveLicenseNetErrors < 2) {
+            consecutiveLicenseNetErrors += 1;
+            return activeLicenseSession;
+        }
+        throw new Error(msg);
+    }
 }
 
-function requireAdminLicenseSession() {
-    const session = requireLicenseSession();
+async function requireAdminLicenseSession() {
+    const session = await requireLicenseSession(true);
     if (session.role !== 'admin') {
-        throw new Error('Administrator privileges are required to manage licenses and users.');
+        throw new Error('Administrator privileges are required to manage licenses and devices.');
     }
     return session;
 }
 
 function startLicenseHeartbeat() {
     if (licenseHeartbeatTimer) clearInterval(licenseHeartbeatTimer);
-    licenseHeartbeatTimer = setInterval(() => {
-        if (!activeSessionToken || !licenseManager) return;
-        const check = licenseManager.validateSession({ sessionToken: activeSessionToken });
-        if (!check.valid) {
-            activeSessionToken = '';
-            activeLicenseSession = null;
-            void saveEncryptedSessionToken('');
-            emitLicenseStatusChanged();
-        } else {
-            activeLicenseSession = check.session;
+    licenseHeartbeatTimer = setInterval(async () => {
+        if (!activeSessionToken) return;
+        try {
+            await ensureDatabaseReady();
+            const check = await licenseService.validateSession({ sessionToken: activeSessionToken });
+            if (!check.valid) {
+                activeSessionToken = '';
+                activeLicenseSession = null;
+                lastLicenseValidatedAt = 0;
+                remoteSyncedLicenseId = '';
+                resetSyncedHashes();
+                await saveEncryptedSessionToken('');
+                emitLicenseStatusChanged();
+            } else {
+                consecutiveLicenseNetErrors = 0;
+                activeLicenseSession = check.session;
+                lastLicenseValidatedAt = Date.now();
+            }
+        } catch (_err) {
+            consecutiveLicenseNetErrors += 1;
+            if (consecutiveLicenseNetErrors >= 3) {
+                activeLicenseSession = null;
+                lastLicenseValidatedAt = 0;
+                emitLicenseStatusChanged();
+            }
         }
     }, 60000);
 }
@@ -1218,29 +1444,41 @@ function startLicenseHeartbeat() {
 function registerIpcHandlers() {
     const rawHandle = ipcMain.handle.bind(ipcMain);
 
-    rawHandle('license:get-status', () => {
-        if (activeSessionToken && licenseManager) {
-            const check = licenseManager.validateSession({ sessionToken: activeSessionToken });
-            if (check.valid) {
-                activeLicenseSession = check.session;
-            } else {
-                activeSessionToken = '';
-                activeLicenseSession = null;
-                void saveEncryptedSessionToken('');
+    rawHandle('license:get-status', async () => {
+        if (activeSessionToken) {
+            try {
+                await ensureDatabaseReady();
+                const check = await licenseService.validateSession({ sessionToken: activeSessionToken });
+                if (check.valid) {
+                    consecutiveLicenseNetErrors = 0;
+                    activeLicenseSession = check.session;
+                    lastLicenseValidatedAt = Date.now();
+                } else {
+                    activeSessionToken = '';
+                    activeLicenseSession = null;
+                    lastLicenseValidatedAt = 0;
+                    remoteSyncedLicenseId = '';
+                    resetSyncedHashes();
+                    await saveEncryptedSessionToken('');
+                }
+            } catch (_err) {
+                // Keep existing state or stay unauthenticated if unreachable.
             }
         }
         return publicLicenseStatus();
     });
 
     rawHandle('license:login', async (_event, payload = {}) => {
-        const res = licenseManager.activateAndLogin({
-            userId: payload.userId,
-            password: payload.password,
+        await ensureDatabaseReady();
+        const res = await licenseService.activateByKey({
             licenseKey: payload.licenseKey || ''
         });
+        consecutiveLicenseNetErrors = 0;
         activeSessionToken = res.sessionToken;
         activeLicenseSession = res.session;
+        lastLicenseValidatedAt = Date.now();
         await saveEncryptedSessionToken(res.sessionToken);
+        await loadRemoteAppData();
         await transitionToMainWindow();
         emitLicenseStatusChanged();
         return publicLicenseStatus();
@@ -1250,11 +1488,14 @@ function registerIpcHandlers() {
         if (activeCampaign) {
             throw new Error('Stop the running campaign before deactivating this license.');
         }
-        if (activeSessionToken && licenseManager) {
-            licenseManager.deactivateSession({ sessionToken: activeSessionToken });
+        if (activeSessionToken && licenseService) {
+            await licenseService.deactivateSession({ sessionToken: activeSessionToken }).catch(() => {});
         }
         activeSessionToken = '';
         activeLicenseSession = null;
+        lastLicenseValidatedAt = 0;
+        remoteSyncedLicenseId = '';
+        resetSyncedHashes();
         await saveEncryptedSessionToken('');
         await showAuthRequiredWindow();
         return publicLicenseStatus();
@@ -1264,81 +1505,94 @@ function registerIpcHandlers() {
         app.quit();
     });
 
-    rawHandle('license:admin-overview', () => {
-        requireAdminLicenseSession();
-        return {
-            licenses: licenseManager.listLicenses(),
-            users: licenseManager.listUsers(),
-            bindings: licenseManager.listBindings(),
-            auditLogs: licenseManager.listAuditLogs(100)
-        };
+    rawHandle('license:admin-overview', async () => {
+        await requireAdminLicenseSession();
+        const [licenses, users, bindings, auditLogs] = await Promise.all([
+            licenseService.listLicenses(),
+            licenseService.listUsers(),
+            licenseService.listBindings(),
+            licenseService.listAuditLogs(100)
+        ]);
+        return { licenses, users, bindings, auditLogs };
     });
 
-    rawHandle('license:admin-generate-key', () => {
-        requireAdminLicenseSession();
+    rawHandle('license:admin-generate-key', async () => {
+        await requireAdminLicenseSession();
         return { licenseKey: generateLicenseKey() };
     });
 
-    rawHandle('license:admin-create-license', (_event, payload = {}) => {
-        requireAdminLicenseSession();
-        return licenseManager.createLicense(payload);
+    rawHandle('license:admin-create-license', async (_event, payload = {}) => {
+        await requireAdminLicenseSession();
+        return licenseService.createLicense(payload);
     });
 
-    rawHandle('license:admin-update-license', (_event, payload = {}) => {
-        requireAdminLicenseSession();
-        const updated = licenseManager.updateLicense(payload);
+    rawHandle('license:admin-update-license', async (_event, payload = {}) => {
+        await requireAdminLicenseSession();
+        const updated = await licenseService.updateLicense(payload);
         if (updated.status !== 'active' && activeLicenseSession?.licenseId === updated.id) {
             activeSessionToken = '';
             activeLicenseSession = null;
-            void saveEncryptedSessionToken('');
+            lastLicenseValidatedAt = 0;
+            remoteSyncedLicenseId = '';
+            resetSyncedHashes();
+            await saveEncryptedSessionToken('');
             emitLicenseStatusChanged();
         }
         return updated;
     });
 
-    rawHandle('license:admin-create-user', (_event, payload = {}) => {
-        requireAdminLicenseSession();
-        return licenseManager.createUser(payload);
+    rawHandle('license:admin-create-user', async (_event, payload = {}) => {
+        await requireAdminLicenseSession();
+        return licenseService.createUser(payload);
     });
 
-    rawHandle('license:admin-update-user', (_event, payload = {}) => {
-        requireAdminLicenseSession();
-        const updated = licenseManager.updateUser(payload);
+    rawHandle('license:admin-update-user', async (_event, payload = {}) => {
+        await requireAdminLicenseSession();
+        const updated = await licenseService.updateUser(payload);
         if (updated.status !== 'active' && activeLicenseSession?.userRecordId === updated.id) {
             activeSessionToken = '';
             activeLicenseSession = null;
-            void saveEncryptedSessionToken('');
+            lastLicenseValidatedAt = 0;
+            await saveEncryptedSessionToken('');
             emitLicenseStatusChanged();
         }
         return updated;
     });
 
-    rawHandle('license:admin-release-device', (_event, bindingId) => {
-        requireAdminLicenseSession();
-        const res = licenseManager.forceDeactivateBinding(bindingId);
+    rawHandle('license:admin-release-device', async (_event, bindingId) => {
+        await requireAdminLicenseSession();
+        const res = await licenseService.forceDeactivateBinding(bindingId);
         if (activeLicenseSession?.bindingId === bindingId) {
             activeSessionToken = '';
             activeLicenseSession = null;
-            void saveEncryptedSessionToken('');
+            lastLicenseValidatedAt = 0;
+            remoteSyncedLicenseId = '';
+            resetSyncedHashes();
+            await saveEncryptedSessionToken('');
             emitLicenseStatusChanged();
         }
         return res;
     });
 
     const handleProtected = (channel, handler) => rawHandle(channel, async (event, ...args) => {
-        requireLicenseSession();
+        await requireLicenseSession(channel === 'campaigns:start' || channel === 'campaigns:start-batch');
         return handler(event, ...args);
     });
 
     // Gate every subsequent application IPC handler behind a valid license session.
     ipcMain.handle = handleProtected;
 
-    ipcMain.handle('app:load-data', () => ({
-        contacts: store.contacts,
-        campaigns: store.campaigns,
-        settings: publicSettings(),
-        categories: allKnownCategories()
-    }));
+    ipcMain.handle('app:load-data', async () => {
+        if (activeLicenseSession && remoteSyncedLicenseId !== activeLicenseSession.licenseId) {
+            await loadRemoteAppData();
+        }
+        return {
+            contacts: store.contacts,
+            campaigns: store.campaigns,
+            settings: publicSettings(),
+            categories: allKnownCategories()
+        };
+    });
 
     ipcMain.handle('categories:create', async (_event, name) => {
         store.categories = addCategoryName(allKnownCategories(), name);
@@ -2550,7 +2804,7 @@ async function createLoginWindow() {
     }
     loginWindow = new BrowserWindow({
         width: 460,
-        height: 315,
+        height: 265,
         frame: false,
         resizable: false,
         minimizable: false,
@@ -2623,7 +2877,8 @@ async function showAuthRequiredWindow() {
 async function recordOpenEvent(trackingId) {
     if (!trackingId) return;
     const nowIso = new Date().toISOString();
-    let updated = false;
+    const touchedLogs = [];
+    const touchedCampaigns = [];
 
     for (const log of Array.isArray(store.deliveryLogs) ? store.deliveryLogs : []) {
         if (log && log.trackingId === trackingId) {
@@ -2631,7 +2886,7 @@ async function recordOpenEvent(trackingId) {
             if (!log.openedAt) log.openedAt = nowIso;
             log.lastOpenedAt = nowIso;
             log.openedCount = (Number(log.openedCount) || 0) + 1;
-            updated = true;
+            touchedLogs.push(log);
         }
     }
 
@@ -2643,17 +2898,22 @@ async function recordOpenEvent(trackingId) {
                 if (!r.openedAt) r.openedAt = nowIso;
                 r.openedCount = (Number(r.openedCount) || 0) + 1;
                 campaignTouched = true;
-                updated = true;
             }
         }
         if (campaignTouched) {
             campaign.opened = campaign.results.filter((entry) => entry.opened === true).length;
+            touchedCampaigns.push(campaign);
             emitCampaignUpdate(campaign);
         }
     }
 
-    if (updated) {
-        await persistStore();
+    if (touchedLogs.length > 0 || touchedCampaigns.length > 0) {
+        await persistStore({
+            explicitOnly: true,
+            upsertCampaigns: touchedCampaigns,
+            upsertLogs: touchedLogs,
+            throwOnRemoteError: false
+        });
         if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('analytics:update');
         }
@@ -2714,18 +2974,24 @@ if (!gotSingleInstanceLock) {
     app.whenReady().then(async () => {
         const userDataDir = app.getPath('userData');
         storePath = path.join(userDataDir, 'zenmailer-data.json');
-        licenseDbPath = path.join(userDataDir, 'zenmailer-licenses.db');
         sessionFilePath = path.join(userDataDir, 'zenmailer-session.json');
 
-        licenseManager = new LicenseManager(licenseDbPath);
         const savedToken = await loadSavedSessionToken();
         if (savedToken) {
-            const check = licenseManager.validateSession({ sessionToken: savedToken });
-            if (check.valid) {
-                activeSessionToken = savedToken;
-                activeLicenseSession = check.session;
-            } else {
-                await saveEncryptedSessionToken('');
+            try {
+                await ensureDatabaseReady();
+                const check = await licenseService.validateSession({ sessionToken: savedToken });
+                if (check.valid) {
+                    activeSessionToken = savedToken;
+                    activeLicenseSession = check.session;
+                    lastLicenseValidatedAt = Date.now();
+                } else {
+                    await saveEncryptedSessionToken('');
+                }
+            } catch (err) {
+                console.error('License check on startup failed:', redactSecrets(err?.message || ''));
+                activeSessionToken = '';
+                activeLicenseSession = null;
             }
         }
 
@@ -2736,6 +3002,11 @@ if (!gotSingleInstanceLock) {
             if (!Array.isArray(store.categories)) store.categories = [];
         } catch (error) {
             if (error.code !== 'ENOENT') console.error('Could not read local app data:', error);
+        }
+        if (activeLicenseSession) {
+            await loadRemoteAppData().catch((err) => {
+                console.error('Could not load MongoDB workspace data:', redactSecrets(err?.message || ''));
+            });
         }
         await startTrackingServer();
         registerIpcHandlers();
@@ -2760,7 +3031,7 @@ app.on('before-quit', () => {
         licenseHeartbeatTimer = null;
     }
     trackingServer?.close();
-    licenseManager?.close();
+    void dbConnection?.close().catch(() => {});
 });
 
 app.on('window-all-closed', () => {

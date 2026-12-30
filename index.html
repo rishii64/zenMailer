@@ -1832,16 +1832,8 @@
             </div>
             <form id="license-login-form" class="license-panel-body" novalidate>
                 <label class="license-field-row">
-                    <span>User ID</span>
-                    <input id="license-user-id" class="um-input" type="text" autocomplete="username" placeholder="admin@zenmailer.local" required>
-                </label>
-                <label class="license-field-row">
-                    <span>Password</span>
-                    <input id="license-password" class="um-input" type="password" autocomplete="current-password" placeholder="Enter password" required>
-                </label>
-                <label class="license-field-row">
                     <span>License Key</span>
-                    <input id="license-key" class="um-input" type="text" autocomplete="off" placeholder="Optional if assigned (e.g. ZEN-XXXX-XXXX-XXXX)">
+                    <input id="license-key" class="um-input" type="text" autocomplete="off" placeholder="Enter License Key (e.g. ZEN-ADMIN-2026)" required>
                 </label>
                 <div id="license-login-error" class="um-form-error license-login-error" role="alert" hidden></div>
                 <div class="license-panel-actions">
@@ -1849,7 +1841,7 @@
                         <span id="license-version-label">Version: v1.0.0</span>
                         <span id="license-device-label" class="license-device-pill">Device: —</span>
                     </div>
-                    <button id="license-login-btn" class="button-primary license-submit-btn" type="submit">Login</button>
+                    <button id="license-login-btn" class="button-primary license-submit-btn" type="submit">Activate &amp; Login</button>
                 </div>
             </form>
         </div>
@@ -1884,6 +1876,9 @@
 
         <div class="license-dialog-body">
             <section id="lic-panel-session" class="lic-panel">
+                <div class="lic-admin-form" style="margin-bottom: 12px;">
+                    <small id="lic-db-status" class="muted-copy" style="display:block;">Central Database: Connected · Shared workspace synced across authorized devices</small>
+                </div>
                 <div id="lic-session-grid" class="lic-session-grid"></div>
                 <div class="lic-session-actions">
                     <button id="license-deactivate-btn" class="compact-action compact-action-danger" type="button">Deactivate This Device &amp; Sign Out</button>
@@ -1905,8 +1900,11 @@
                             <input id="lic-new-label" class="um-input" type="text" placeholder="e.g. Sales Team Seat">
                         </label>
                         <label class="field">
-                            <span>Max Users</span>
-                            <input id="lic-new-max-users" class="um-input" type="number" min="1" value="1">
+                            <span>Role</span>
+                            <select id="lic-new-role" class="um-input">
+                                <option value="user">User (Standard)</option>
+                                <option value="admin">Admin (Full Access)</option>
+                            </select>
                         </label>
                         <label class="field">
                             <span>Max Machines</span>
@@ -1931,7 +1929,7 @@
                             <tr>
                                 <th>License Key</th>
                                 <th>Label</th>
-                                <th>Users</th>
+                                <th>Role</th>
                                 <th>Machines</th>
                                 <th>Expiry</th>
                                 <th>Status</th>

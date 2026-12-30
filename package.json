@@ -6,6 +6,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "nodemon --watch main.js --watch preload.js --watch renderer.js --watch domain.js --exec \"electron .\"",
+    "license-server": "node license-server.js",
     "test": "node --test",
     "dist": "electron-builder --win"
   },
@@ -23,6 +24,7 @@
     }
   },
   "dependencies": {
+    "mongoose": "^9.14.1",
     "nodemailer": "^10.6.7",
     "npm": "^12.2.3"
   },
@@ -38,7 +40,10 @@
       "renderer.js",
       "domain.js",
       "importers.js",
-      "license.js",
+      "license-common.js",
+      "license-models.js",
+      "license-service.js",
+      "app-data-models.js",
       "index.html",
       "login.html",
       "styles.css",

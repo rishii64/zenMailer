@@ -53,16 +53,8 @@
         </div>
         <form id="login-form" class="license-panel-body" novalidate>
             <label class="license-field-row">
-                <span>User ID</span>
-                <input id="login-user-id" class="um-input" type="text" autocomplete="username" placeholder="admin@zenmailer.local" required>
-            </label>
-            <label class="license-field-row">
-                <span>Password</span>
-                <input id="login-password" class="um-input" type="password" autocomplete="current-password" placeholder="Enter password" required>
-            </label>
-            <label class="license-field-row">
                 <span>License Key</span>
-                <input id="login-license-key" class="um-input" type="text" autocomplete="off" placeholder="Optional if assigned (ZEN-XXXX-XXXX-XXXX)">
+                <input id="login-license-key" class="um-input" type="text" autocomplete="off" placeholder="Enter License Key (e.g. ZEN-ADMIN-2026)" required>
             </label>
             <div id="login-error" class="um-form-error license-login-error" role="alert" hidden></div>
             <div class="license-panel-actions">
@@ -70,7 +62,7 @@
                     <span id="login-version">Version: v1.0.0</span>
                     <span id="login-device" class="license-device-pill">Device: —</span>
                 </div>
-                <button id="login-submit-btn" class="button-primary license-submit-btn" type="submit">Login</button>
+                <button id="login-submit-btn" class="button-primary license-submit-btn" type="submit">Activate &amp; Login</button>
             </div>
         </form>
     </div>
@@ -89,8 +81,6 @@
 
             const api = window.zenMailer;
             const form = document.querySelector('#login-form');
-            const userInput = document.querySelector('#login-user-id');
-            const passInput = document.querySelector('#login-password');
             const keyInput = document.querySelector('#login-license-key');
             const errBox = document.querySelector('#login-error');
             const submitBtn = document.querySelector('#login-submit-btn');
@@ -113,16 +103,14 @@
                 submitBtn.textContent = 'Verifying…';
                 try {
                     await api.loginLicense({
-                        userId: userInput.value.trim(),
-                        password: passInput.value,
                         licenseKey: keyInput.value.trim()
                     });
                 } catch (err) {
                     showError(err?.message || 'License activation failed.');
-                    passInput.focus();
+                    keyInput.focus();
                 } finally {
                     submitBtn.disabled = false;
-                    submitBtn.textContent = 'Login';
+                    submitBtn.textContent = 'Activate & Login';
                 }
             });
 
@@ -133,7 +121,7 @@
                         deviceEl.textContent = `Device: ${status.device.machineId}`;
                         deviceEl.title = `${status.device.machineName} (${status.device.platform})`;
                     }
-                    userInput.focus();
+                    keyInput.focus();
                 })
                 .catch((err) => {
                     showError(err?.message || 'Could not initialize licensing.');

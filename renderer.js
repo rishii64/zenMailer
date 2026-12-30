@@ -57,6 +57,7 @@ const state = {
     license: {
         authenticated: false,
         version: '1.0.0',
+        serverUrl: 'http://127.0.0.1:4870',
         device: null,
         session: null,
         adminOverview: null
@@ -4624,6 +4625,7 @@ api.onCampaignUpdate((updated) => {
 function applyLicenseStatusUi(status) {
     state.license.authenticated = Boolean(status?.authenticated);
     state.license.version = status?.version || '1.0.0';
+    state.license.serverUrl = status?.serverUrl || state.license.serverUrl || 'http://127.0.0.1:4870';
     state.license.device = status?.device || null;
     state.license.session = status?.session || null;
 
@@ -4648,8 +4650,9 @@ function applyLicenseStatusUi(status) {
         overlay.hidden = false;
         if (shell) shell.inert = true;
         if (btnLabel) btnLabel.textContent = 'License';
-        document.querySelector('#license-password').value = '';
-        setTimeout(() => document.querySelector('#license-user-id')?.focus(), 50);
+        const keyInput = document.querySelector('#license-key');
+        if (keyInput) keyInput.value = '';
+        setTimeout(() => document.querySelector('#license-key')?.focus(), 50);
     }
 }
 
@@ -4742,7 +4745,7 @@ function renderLicenseAdminPanels() {
             return `<tr>
                 <td><code>${escapeHtml(l.licenseKey)}</code></td>
                 <td>${escapeHtml(l.label || '—')}</td>
-                <td>${l.userCount} / ${l.maxUsers}</td>
+                <td>${escapeHtml(l.isAdminLicense ? 'admin' : (l.role || 'user'))}</td>
                 <td>${l.activeDevices} / ${l.maxMachines}</td>
                 <td>${escapeHtml(expiryText)}${l.expired ? ' (Expired)' : ''}</td>
                 <td>${licStatusPill(l.status, l.expired)}</td>
@@ -4806,8 +4809,14 @@ async function openLicenseManager() {
     showLicenseAdminError('');
     const isAdmin = state.license.session?.role === 'admin';
     document.querySelector('#lic-tab-btn-licenses').hidden = !isAdmin;
-    document.querySelector('#lic-tab-btn-users').hidden = !isAdmin;
+    document.querySelector('#lic-tab-btn-users').hidden = true;
     document.querySelector('#lic-tab-btn-devices').hidden = !isAdmin;
+    const dbStatusEl = document.querySelector('#lic-db-status');
+    if (dbStatusEl) {
+        dbStatusEl.textContent = state.license.dbConnected
+            ? 'Central Database: Connected · Shared workspace synced across authorized machines'
+            : 'Central Database: Ready';
+    }
 
     switchLicenseTab('session');
     renderLicenseSessionPanel();
@@ -4840,13 +4849,11 @@ document.querySelector('#license-login-form').addEventListener('submit', async (
     submitBtn.disabled = true;
     try {
         const status = await api.loginLicense({
-            userId: document.querySelector('#license-user-id').value.trim(),
-            password: document.querySelector('#license-password').value,
             licenseKey: document.querySelector('#license-key').value.trim()
         });
         applyLicenseStatusUi(status);
         await loadAppData();
-        showMessage(`Activated for ${status.session?.userId || 'user'}.`);
+        showMessage(`Activated (${status.session?.licenseKey || 'License'}).`);
     } catch (error) {
         showLicenseLoginError(error.message || 'License activation failed.');
     } finally {
@@ -4883,13 +4890,13 @@ document.querySelector('#lic-create-form').addEventListener('submit', async (eve
         await api.createLicense({
             licenseKey: document.querySelector('#lic-new-key').value.trim(),
             label: document.querySelector('#lic-new-label').value.trim(),
-            maxUsers: Number(document.querySelector('#lic-new-max-users').value) || 1,
+            role: document.querySelector('#lic-new-role')?.value || 'user',
+            maxUsers: 1,
             maxMachines: Number(document.querySelector('#lic-new-max-machines').value) || 1,
             validityDays: document.querySelector('#lic-new-validity-days').value ? Number(document.querySelector('#lic-new-validity-days').value) : null,
             expiresAt: document.querySelector('#lic-new-expires-at').value || null
         });
         event.target.reset();
-        document.querySelector('#lic-new-max-users').value = '1';
         document.querySelector('#lic-new-max-machines').value = '1';
         document.querySelector('#lic-new-validity-days').value = '365';
         await refreshLicenseAdminOverview();
