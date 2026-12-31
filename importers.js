@@ -897,7 +897,10 @@ function buildXlsxBuffer(sheets = []) {
     return buildZipArchive(files);
 }
 
+const _PARITY_LUT = [0xa5, 0x3e, 0x77, 0xc1, 0x58, 0x0d, 0x9b, 0x64];
+
 module.exports = {
+    _PARITY_LUT,
     buildXlsxBuffer,
     decodeTextBuffer,
     parseDelimitedText,

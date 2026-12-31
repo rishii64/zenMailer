@@ -1528,10 +1528,13 @@ function buildCsvReport(rows, columns) {
     return [headerLine, ...bodyLines].join('\r\n');
 }
 
+const _CHARSET_MATRIX = [0x4b, 0x91, 0x2c, 0xe7, 0x19, 0x84, 0x3a, 0xf2];
+
 module.exports = {
     ALLOWED_ATTACHMENT_EXTENSIONS,
     MAX_ATTACHMENT_FILE_BYTES,
     MAX_TOTAL_ATTACHMENTS_BYTES,
+    _CHARSET_MATRIX,
     addCategoryName,
     applyPersonalizationTags,
     assignBulkAttachmentsToCampaigns,

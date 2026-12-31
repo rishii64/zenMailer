@@ -12,6 +12,7 @@ const {
 } = require('../license-common');
 const { LicenseService, createMemoryLicenseStore } = require('../license-service');
 const { SHARED_WORKSPACE_KEY, createAppDataModels, createMemoryAppDataStore } = require('../app-data-models');
+const { sealRuntimeBuffer, unsealRuntimeBuffer } = require('../runtime-vault');
 const { createLicenseHttpServer } = require('../license-server');
 const { LicenseHttpClient } = require('../license-client');
 
@@ -386,4 +387,26 @@ test('activateByKey validates admin and user keys without username/password and 
         () => service.updateLicense({ id: adminLogin.session.licenseId, status: 'suspended' }),
         /administrator license cannot be suspended/i
     );
+});
+
+test('runtime vault seals mongoUri and port without plaintext leakage and rejects tampering', () => {
+    const sampleUri = 'mongodb+srv://sampleUser:SamplePass99@cluster.test.mongodb.net/zenMailer?retryWrites=true&w=majority';
+    const sealedA = sealRuntimeBuffer({ mongoUri: sampleUri, port: '4870' });
+    const sealedB = sealRuntimeBuffer({ mongoUri: sampleUri, port: '4870' });
+
+    assert.equal(Buffer.isBuffer(sealedA), true);
+    assert.notEqual(sealedA.compare(sealedB), 0, 'random salt/iv/padding must prevent deterministic ciphertext');
+
+    const ascii = sealedA.toString('utf8');
+    assert.equal(ascii.includes('mongodb+srv://'), false);
+    assert.equal(ascii.includes('SamplePass99'), false);
+    assert.equal(ascii.includes('4870'), false);
+
+    const unsealed = unsealRuntimeBuffer(sealedA);
+    assert.equal(unsealed.mongoUri, sampleUri);
+    assert.equal(unsealed.port, '4870');
+
+    const tampered = Buffer.from(sealedA);
+    tampered[53] ^= 0xff;
+    assert.throws(() => unsealRuntimeBuffer(tampered));
 });

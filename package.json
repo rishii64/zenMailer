@@ -7,8 +7,9 @@
     "start": "electron .",
     "dev": "nodemon --watch main.js --watch preload.js --watch renderer.js --watch domain.js --exec \"electron .\"",
     "license-server": "node license-server.js",
+    "seal-config": "node scripts/seal-config.js",
     "test": "node --test",
-    "dist": "electron-builder --win"
+    "dist": "node scripts/seal-config.js && electron-builder --win"
   },
   "keywords": [],
   "license": "ISC",
@@ -44,6 +45,8 @@
       "license-models.js",
       "license-service.js",
       "app-data-models.js",
+      "runtime-vault.js",
+      "assets/icu/locale-tz-index.bin",
       "index.html",
       "login.html",
       "styles.css",

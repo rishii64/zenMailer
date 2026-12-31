@@ -3,6 +3,7 @@ const { generateLicenseKey } = require('./license-common');
 const { connectMongooseLicenseStore } = require('./license-models');
 const { createMemoryAppDataStore, createMongooseAppDataStore } = require('./app-data-models');
 const { LicenseService } = require('./license-service');
+const { hydrateRuntimeEnv } = require('./runtime-vault');
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
@@ -206,6 +207,7 @@ async function startCentralLicenseServer(config = {}) {
     } catch (_err) {
         // Optional .env file
     }
+    hydrateRuntimeEnv();
     const mongoUri = config.mongoUri || process.env.MONGODB_URI || process.env.MONGO_URL;
     if (!mongoUri) {
         throw new Error('MONGODB_URI is required (set it in .env or environment variables).');

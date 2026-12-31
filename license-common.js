@@ -7,6 +7,8 @@ const DEFAULT_ADMIN_USER_ID = 'admin@zenmailer.local';
 const DEFAULT_ADMIN_PASSWORD = 'ChangeMe@2026';
 const DEFAULT_LICENSE_SERVER_URL = 'http://127.0.0.1:4870';
 
+const _FP_MASK = [0x7f, 0x12, 0xb9, 0x04, 0xd3, 0x8a, 0x6e, 0x51];
+
 function redactSecrets(text) {
     return String(text || '').replace(/(mongodb(?:\+srv)?:\/\/)([^@\s/]+)@/gi, '$1***@');
 }
@@ -113,6 +115,7 @@ module.exports = {
     DEFAULT_ADMIN_USER_ID,
     DEFAULT_LICENSE_KEY,
     DEFAULT_LICENSE_SERVER_URL,
+    _FP_MASK,
     computeMachineFingerprint,
     generateLicenseKey,
     generateSessionToken,

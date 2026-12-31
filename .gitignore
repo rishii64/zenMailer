@@ -15,10 +15,11 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# Environment variables
+# Environment variables & sealed runtime vault
 .env
 .env.local
 .env.*.local
+assets/icu/
 samples/*-mail-api_config.json
 
 # Test & coverage output

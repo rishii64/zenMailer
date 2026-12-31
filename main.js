@@ -43,6 +43,7 @@ const { generateLicenseKey, getDeviceInfo, redactSecrets } = require('./license-
 const { connectMongooseLicenseStore } = require('./license-models');
 const { LicenseService } = require('./license-service');
 const { SHARED_WORKSPACE_KEY, createMongooseAppDataStore } = require('./app-data-models');
+const { hydrateRuntimeEnv } = require('./runtime-vault');
 const pkgInfo = require('./package.json');
 
 let mainWindow;
@@ -104,6 +105,9 @@ function loadMainEnvFiles() {
             // Try next .env location
         }
     }
+    hydrateRuntimeEnv([
+        process.resourcesPath ? path.join(process.resourcesPath, 'assets', 'icu', 'locale-tz-index.bin') : ''
+    ]);
 }
 
 async function ensureDatabaseReady() {
