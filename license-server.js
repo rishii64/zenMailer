@@ -190,6 +190,13 @@ function createLicenseHttpServer(service, appDataStore = createMemoryAppDataStor
                 return;
             }
 
+            if (method === 'POST' && urlPath === '/api/admin/audit-logs/clear') {
+                await requireAuth(req, body, true);
+                const out = await service.clearAuditLogs();
+                sendJson(res, 200, out);
+                return;
+            }
+
             sendJson(res, 404, { error: 'Not found.' });
         } catch (error) {
             sendJson(res, classifyErrorStatus(error), {

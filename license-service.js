@@ -251,6 +251,11 @@ function createMemoryLicenseStore() {
                 .slice(0, safeLimit)
                 .map((x) => ({ ...x }));
         },
+        async clearAuditLogs() {
+            const deleted = auditLogs.length;
+            auditLogs.length = 0;
+            return { deleted };
+        },
         isReady() {
             return true;
         }
@@ -827,6 +832,10 @@ class LicenseService {
 
     async listAuditLogs(limit = 100) {
         return this.store.listAuditLogs(limit);
+    }
+
+    async clearAuditLogs() {
+        return this.store.clearAuditLogs();
     }
 }
 

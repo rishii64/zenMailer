@@ -4,6 +4,12 @@
     font-synthesis: none;
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
+    --fs-xs: clamp(10.5px, 0.72vw, 11.5px);
+    --fs-sm: clamp(11.5px, 0.82vw, 12.5px);
+    --fs-base: clamp(12.5px, 0.88vw, 13.5px);
+    --fs-md: clamp(13.5px, 1vw, 15px);
+    --fs-lg: clamp(15px, 1.18vw, 17px);
+    font-size: var(--fs-base);
 
     /* Surfaces */
     --bg-app: #e4eaf3;
@@ -295,48 +301,156 @@ button {
 /* Action Toolbar */
 .toolbar {
     position: relative;
-    z-index: 3;
+    z-index: 5;
     flex-shrink: 0;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 8px 14px;
+    gap: clamp(5px, 0.65vw, 8px);
+    padding: 8px clamp(8px, 1.1vw, 14px);
     background: linear-gradient(180deg, rgba(88, 101, 242, 0.05) 0%, transparent 100%), var(--bg-chrome);
     border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+
+.toolbar::-webkit-scrollbar {
+    display: none;
 }
 
 .toolbar-group {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: clamp(4px, 0.5vw, 6px);
+    flex-shrink: 0;
 }
 
 .toolbar-spacer {
-    flex: 1;
+    flex: 1 1 8px;
+    min-width: 4px;
 }
 
 .toolbar-divider {
     width: 1px;
     height: 24px;
-    margin: 0 4px;
+    margin: 0 2px;
     background: var(--border-subtle);
+    flex-shrink: 0;
 }
 
 .tool-button {
-    height: 36px;
+    height: clamp(32px, 2.7vw, 36px);
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    padding: 0 13px;
+    gap: clamp(5px, 0.6vw, 8px);
+    padding: 0 clamp(8px, 0.9vw, 13px);
     border: 1px solid var(--border-subtle);
     border-radius: 9px;
     background: var(--bg-surface);
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: var(--fs-sm);
     font-weight: 550;
+    white-space: nowrap;
+    flex-shrink: 0;
     cursor: pointer;
     box-shadow: var(--shadow-sm);
     transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.drawer-toggle-btn {
+    padding: 0 8px;
+    display: none;
+}
+
+.drawer-customize-btn {
+    position: relative;
+    display: none;
+}
+
+.drawer-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 10.5px;
+    font-weight: 700;
+}
+
+.toolbar-drawer {
+    position: relative;
+    z-index: 4;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-popover);
+    padding: 12px clamp(10px, 1.4vw, 18px);
+}
+
+.toolbar-drawer-inner {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+}
+
+.toolbar-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 8px;
+    font-size: var(--fs-sm);
+}
+
+.toolbar-drawer-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+.toolbar-drawer-prefs {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
+    gap: 6px 10px;
+}
+
+.toolbar-pref-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+}
+
+.admin-workspace-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 14px;
+    background: rgba(88, 101, 242, 0.12);
+    border-bottom: 1px solid var(--accent-border);
+    color: var(--accent-text);
+    font-size: var(--fs-sm);
+    font-weight: 600;
+}
+
+.sidebar-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 19;
+    background: var(--bg-backdrop);
+}
+
+.tool-hidden-by-pref {
+    display: none !important;
 }
 
 .tool-button:hover:not(:disabled) {
@@ -1271,7 +1385,7 @@ button {
 }
 
 .compact-action {
-    height: 29px;
+    height: 22px;
     padding: 0 11px;
     border: 1px solid var(--accent-border);
     border-radius: 7px;
@@ -1408,8 +1522,8 @@ button {
 }
 
 .app-dialog::backdrop {
-    background: var(--bg-backdrop);
-    backdrop-filter: blur(6px);
+    background: rgba(15, 18, 28, 0.35);
+    backdrop-filter: none;
 }
 
 /* .app-dialog form {
@@ -3047,6 +3161,7 @@ button {
 
 .category-manager-dialog {
     width: min(500px, 92vw);
+    padding: 1rem;
 }
 
 .category-create-row {
@@ -3918,13 +4033,28 @@ button {
     color: var(--danger-text);
 }
 
+@media (max-width: 1200px) {
+    .drawer-customize-btn {
+        display: inline-flex;
+    }
+
+    .toolbar .language-wrap,
+    .toolbar [data-tool-id="dashboard"] {
+        display: none;
+    }
+
+    .toolbar-divider {
+        display: none;
+    }
+}
+
 @media (max-width: 1050px) {
     .workspace {
         grid-template-columns: 205px minmax(0, 1fr);
     }
 
     .tool-button {
-        padding: 0 10px;
+        padding: 0 9px;
     }
 
     .campaign-section {
@@ -3934,6 +4064,47 @@ button {
     .tracking-note {
         display: none;
     }
+
+    .toolbar [data-tool-id="import"],
+    .toolbar [data-tool-id="license"] {
+        display: none;
+    }
+}
+
+@media (max-width: 920px) {
+    .drawer-toggle-btn {
+        display: inline-flex;
+    }
+
+    .workspace {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .sidebar {
+        position: fixed;
+        top: 52px;
+        left: 0;
+        bottom: 28px;
+        width: 260px;
+        z-index: 20;
+        transform: translateX(-105%);
+        transition: transform 0.2s ease;
+        box-shadow: var(--shadow-dialog);
+    }
+
+    .app-shell.sidebar-drawer-open .sidebar {
+        transform: translateX(0);
+    }
+
+    .toolbar [data-tool-id="new-contact"],
+    .toolbar [data-tool-id="settings"],
+    .toolbar [data-tool-id="theme"] {
+        display: none;
+    }
+
+    .toolbar-drawer-inner {
+        grid-template-columns: 1fr;
+    }
 }
 
 @media (max-width: 820px) {
@@ -3942,94 +4113,16 @@ button {
     }
 
     .app-shell {
-        height: auto;
-        min-height: 100vh;
-        overflow: visible;
-    }
-
-    .toolbar {
-        flex-wrap: wrap;
-    }
-
-    .toolbar-divider {
-        display: none;
-    }
-
-    .workspace {
-        grid-template-columns: 1fr;
-        overflow: visible;
-    }
-
-    .sidebar {
-        height: auto;
-        min-height: auto;
-        border-right: 0;
-        border-bottom: 1px solid var(--border-subtle);
-        box-shadow: var(--shadow-card);
-    }
-
-    .sidebar-cat-actions {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    gap: 6px;
-    padding: 8px 2px 2px;
-}
-
-.sidebar-cat-btn {
-    height: 27px;
-    padding: 0 9px;
-    border: 1px solid var(--accent-border);
-    border-radius: 7px;
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background-color 0.13s ease, border-color 0.13s ease;
-}
-
-.sidebar-cat-btn:hover {
-    background: rgba(88, 101, 242, 0.22);
-}
-
-.sidebar-cat-manage {
-    border-color: var(--border-input);
-    background: var(--bg-elevated);
-    color: var(--text-secondary);
-}
-
-.sidebar-cat-manage:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-}
-
-.category-list {
-        flex-direction: row;
-        overflow: auto;
-        gap: 4px;
-        padding: 8px 0 4px;
-    }
-
-    .category-item {
-        width: auto;
-        min-width: max-content;
-    }
-
-    .category-item.active::before {
-        display: none;
-    }
-
-    .sidebar-foot {
-        display: none;
+        height: 100vh;
+        overflow: hidden;
     }
 
     .content-area {
-        min-height: 560px;
+        min-height: 0;
     }
 
     .address-section {
-        min-height: 270px;
+        min-height: 220px;
     }
 
     .campaign-section {
@@ -4401,10 +4494,21 @@ input.is-limit-hit {
     color: var(--text-secondary);
 }
 
-.dash-kpi-emerald strong { color: var(--emerald-text); }
-.dash-kpi-indigo strong { color: var(--accent-text); }
-.dash-kpi-amber strong { color: var(--amber-text); }
-.dash-kpi-danger strong { color: var(--danger-text); }
+.dash-kpi-emerald strong {
+    color: var(--emerald-text);
+}
+
+.dash-kpi-indigo strong {
+    color: var(--accent-text);
+}
+
+.dash-kpi-amber strong {
+    color: var(--amber-text);
+}
+
+.dash-kpi-danger strong {
+    color: var(--danger-text);
+}
 
 .dash-tabs {
     margin: 6px 18px 0;
@@ -4457,8 +4561,13 @@ input.is-limit-hit {
 }
 
 @media (max-width: 900px) {
-    .dash-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .dash-charts-grid { grid-template-columns: 1fr; }
+    .dash-kpi-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .dash-charts-grid {
+        grid-template-columns: 1fr;
+    }
 }
 
 .campaign-select-check {
@@ -4827,6 +4936,7 @@ input.is-limit-hit {
 }
 
 @media (max-width: 760px) {
+
     .lic-form-grid,
     .lic-session-grid {
         grid-template-columns: 1fr;
@@ -4842,4 +4952,105 @@ input.is-limit-hit {
         transition-duration: 0.01ms !important;
         animation-duration: 0.01ms !important;
     }
+}
+
+/* Native Separate Desktop Popup Windows */
+.desktop-popup-body {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    min-width: 0 !important;
+    min-height: 0 !important;
+    overflow: hidden !important;
+    background: var(--bg-surface);
+}
+
+dialog.app-dialog.desktop-popup-dialog {
+    position: static !important;
+    display: flex !important;
+    flex-direction: column !important;
+    box-sizing: border-box !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    max-width: none !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border-radius: 0 !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    overflow: hidden !important;
+}
+
+dialog.app-dialog.desktop-popup-dialog:not(.settings-dialog):not(.contact-dialog):not(.import-dialog):not(.compose-dialog):not(.dashboard-dialog):not(.license-dialog) {
+    padding: 16px 20px !important;
+    overflow: auto !important;
+}
+
+dialog.app-dialog.desktop-popup-dialog > form:not(.category-create-row) {
+    display: flex !important;
+    flex-direction: column !important;
+    flex: 1 1 auto !important;
+    width: 100% !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    margin: 0 !important;
+    overflow: auto !important;
+}
+
+dialog.app-dialog.desktop-popup-dialog.settings-dialog > form,
+dialog.app-dialog.desktop-popup-dialog.contact-dialog > form,
+dialog.app-dialog.desktop-popup-dialog.import-dialog > form,
+dialog.app-dialog.desktop-popup-dialog.compose-dialog > form {
+    overflow: hidden !important;
+}
+
+dialog.app-dialog.desktop-popup-dialog .category-create-row {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    flex: 0 0 auto !important;
+    width: 100% !important;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+dialog.app-dialog.desktop-popup-dialog .category-mgr-list,
+dialog.app-dialog.desktop-popup-dialog .dyn-preview-wrap,
+dialog.app-dialog.desktop-popup-dialog .preview-body-wrap,
+dialog.app-dialog.desktop-popup-dialog .att-preview-stage {
+    flex: 1 1 auto;
+    min-height: 120px;
+    max-height: none !important;
+}
+
+dialog.app-dialog.desktop-popup-dialog .dialog-actions {
+    margin-top: auto;
+    padding-top: 12px;
+    flex-shrink: 0;
+}
+
+dialog.app-dialog.desktop-popup-dialog .settings-body,
+dialog.app-dialog.desktop-popup-dialog .um-body,
+dialog.app-dialog.desktop-popup-dialog .dialog-body,
+dialog.app-dialog.desktop-popup-dialog .license-dialog-body,
+dialog.app-dialog.desktop-popup-dialog .dash-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+}
+
+dialog.app-dialog.desktop-popup-dialog .dialog-header,
+dialog.app-dialog.desktop-popup-dialog .um-modal-titlebar,
+dialog.app-dialog.desktop-popup-dialog .compose-header,
+dialog.app-dialog.desktop-popup-dialog .settings-header {
+    flex-shrink: 0;
+}
+
+dialog.app-dialog.desktop-popup-dialog .dialog-close,
+dialog.app-dialog.desktop-popup-dialog .um-modal-titlebar,
+dialog.app-dialog.desktop-popup-dialog .compose-win-controls {
+    display: none !important;
 }

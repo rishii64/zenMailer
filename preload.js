@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('zenMailer', {
     createLicenseUser: (payload) => ipcRenderer.invoke('license:admin-create-user', payload),
     updateLicenseUser: (payload) => ipcRenderer.invoke('license:admin-update-user', payload),
     releaseLicenseDevice: (bindingId) => ipcRenderer.invoke('license:admin-release-device', bindingId),
+    clearLicenseAuditLogs: () => ipcRenderer.invoke('license:admin-clear-audit-logs'),
+    switchAdminWorkspace: (licenseId) => ipcRenderer.invoke('license:admin-switch-workspace', licenseId),
     onLicenseStatusChanged: (callback) => {
         const listener = (_event, data) => callback(data);
         ipcRenderer.on('license:status-changed', listener);

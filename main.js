@@ -42,7 +42,7 @@ const { buildXlsxBuffer, decodeTextBuffer, parseDelimitedText, parseDocxBuffer, 
 const { generateLicenseKey, getDeviceInfo, redactSecrets } = require('./license-common');
 const { connectMongooseLicenseStore } = require('./license-models');
 const { LicenseService } = require('./license-service');
-const { SHARED_WORKSPACE_KEY, createMongooseAppDataStore } = require('./app-data-models');
+const { createMongooseAppDataStore } = require('./app-data-models');
 const { hydrateRuntimeEnv } = require('./runtime-vault');
 const pkgInfo = require('./package.json');
 
@@ -65,6 +65,8 @@ let trackingServer = null;
 let trackingServerPort = 0;
 let globalSenderNameCursor = 0;
 let remoteSyncedLicenseId = '';
+let viewingWorkspaceLicenseId = '';
+let localOwnerLicenseId = '';
 let remoteSyncQueue = Promise.resolve();
 let syncedHashes = { contacts: '', campaigns: '', categories: '', settings: '', deliveryLogs: '' };
 const pendingOAuthSecrets = new Map();
@@ -149,12 +151,17 @@ async function ensureDatabaseReady() {
     return dbInitPromise;
 }
 
+function effectiveWorkspaceId() {
+    return viewingWorkspaceLicenseId || activeLicenseSession?.licenseId || '';
+}
+
 function enqueueRemoteSave(payload, throwOnError = true) {
-    if (!activeSessionToken || !appDataStore) return Promise.resolve();
+    const targetWs = effectiveWorkspaceId();
+    if (!activeSessionToken || !appDataStore || !targetWs) return Promise.resolve();
     const run = remoteSyncQueue.then(async () => {
         if (!activeSessionToken || !appDataStore) return;
         await ensureDatabaseReady();
-        await appDataStore.saveWorkspace(SHARED_WORKSPACE_KEY, payload);
+        await appDataStore.saveWorkspace(targetWs, payload);
     });
     remoteSyncQueue = run.catch(() => {});
     return throwOnError ? run : run.catch((err) => {
@@ -165,13 +172,20 @@ function enqueueRemoteSave(payload, throwOnError = true) {
 async function loadRemoteAppData() {
     if (!activeSessionToken || !activeLicenseSession) return;
     await ensureDatabaseReady();
-    const remote = await appDataStore.getWorkspace(SHARED_WORKSPACE_KEY);
+    const targetWs = effectiveWorkspaceId();
+    if (!targetWs) return;
+    const remote = await appDataStore.getWorkspace(targetWs);
+    const localMatchesTarget = !localOwnerLicenseId || localOwnerLicenseId === targetWs;
     const localHasData = Boolean(
-        (Array.isArray(store.contacts) && store.contacts.length > 0)
-        || (Array.isArray(store.campaigns) && store.campaigns.length > 0)
-        || (Array.isArray(store.categories) && store.categories.length > 0)
-        || (Array.isArray(store.deliveryLogs) && store.deliveryLogs.length > 0)
-        || (store.settings && Object.keys(store.settings).length > 0)
+        !viewingWorkspaceLicenseId
+        && localMatchesTarget
+        && (
+            (Array.isArray(store.contacts) && store.contacts.length > 0)
+            || (Array.isArray(store.campaigns) && store.campaigns.length > 0)
+            || (Array.isArray(store.categories) && store.categories.length > 0)
+            || (Array.isArray(store.deliveryLogs) && store.deliveryLogs.length > 0)
+            || (store.settings && Object.keys(store.settings).length > 0)
+        )
     );
 
     if (remote && remote.hasData) {
@@ -179,14 +193,16 @@ async function loadRemoteAppData() {
             contacts: Array.isArray(remote.contacts) ? remote.contacts : [],
             campaigns: Array.isArray(remote.campaigns) ? remote.campaigns : [],
             categories: Array.isArray(remote.categories) ? remote.categories : [],
-            settings: remote.settings && typeof remote.settings === 'object' ? remote.settings : (store.settings || {}),
+            settings: remote.settings && typeof remote.settings === 'object' ? remote.settings : {},
             deliveryLogs: Array.isArray(remote.deliveryLogs) ? remote.deliveryLogs : []
         };
-        if (storePath) {
-            await fs.writeFile(storePath, JSON.stringify(store, null, 2), 'utf8').catch(() => {});
+        localOwnerLicenseId = targetWs;
+        if (storePath && !viewingWorkspaceLicenseId) {
+            await fs.writeFile(storePath, JSON.stringify({ _ownerLicenseId: targetWs, ...store }, null, 2), 'utf8').catch(() => {});
         }
         refreshSyncedHashes();
     } else if (localHasData) {
+        localOwnerLicenseId = targetWs;
         await enqueueRemoteSave({
             contacts: store.contacts || [],
             campaigns: store.campaigns || [],
@@ -196,17 +212,24 @@ async function loadRemoteAppData() {
         }, true);
         refreshSyncedHashes();
     } else {
+        store = { contacts: [], campaigns: [], settings: {}, deliveryLogs: [], categories: [] };
+        localOwnerLicenseId = targetWs;
+        if (storePath && !viewingWorkspaceLicenseId) {
+            await fs.writeFile(storePath, JSON.stringify({ _ownerLicenseId: targetWs, ...store }, null, 2), 'utf8').catch(() => {});
+        }
         refreshSyncedHashes();
     }
-    remoteSyncedLicenseId = activeLicenseSession.licenseId || '';
+    remoteSyncedLicenseId = targetWs;
 }
 
 async function persistStore(hints = {}) {
     if (Array.isArray(store.deliveryLogs) && store.deliveryLogs.length > 50000) {
         store.deliveryLogs = store.deliveryLogs.slice(-50000);
     }
-    if (storePath) {
-        await fs.writeFile(storePath, JSON.stringify(store, null, 2), 'utf8');
+    const targetWs = effectiveWorkspaceId();
+    if (storePath && !viewingWorkspaceLicenseId && targetWs) {
+        localOwnerLicenseId = targetWs;
+        await fs.writeFile(storePath, JSON.stringify({ _ownerLicenseId: targetWs, ...store }, null, 2), 'utf8');
     }
     if (!activeSessionToken || !appDataStore) return;
 
@@ -1499,6 +1522,7 @@ function registerIpcHandlers() {
         activeLicenseSession = null;
         lastLicenseValidatedAt = 0;
         remoteSyncedLicenseId = '';
+        viewingWorkspaceLicenseId = '';
         resetSyncedHashes();
         await saveEncryptedSessionToken('');
         await showAuthRequiredWindow();
@@ -1517,7 +1541,41 @@ function registerIpcHandlers() {
             licenseService.listBindings(),
             licenseService.listAuditLogs(100)
         ]);
-        return { licenses, users, bindings, auditLogs };
+        const enrichedLicenses = await Promise.all(
+            licenses.map(async (lic) => {
+                const summary = appDataStore ? await appDataStore.getWorkspaceSummary(lic.id) : { contactsCount: 0, campaignsCount: 0, logsCount: 0 };
+                return { ...lic, ...summary };
+            })
+        );
+        return {
+            licenses: enrichedLicenses,
+            users,
+            bindings,
+            auditLogs,
+            viewingWorkspaceLicenseId
+        };
+    });
+
+    rawHandle('license:admin-switch-workspace', async (_event, targetLicenseId = '') => {
+        await requireAdminLicenseSession();
+        if (activeCampaign) {
+            throw new Error('Stop the running campaign before switching workspaces.');
+        }
+        const cleanId = String(targetLicenseId || '').trim();
+        viewingWorkspaceLicenseId = (cleanId && cleanId !== activeLicenseSession?.licenseId) ? cleanId : '';
+        await loadRemoteAppData();
+        const licenses = await licenseService.listLicenses();
+        const viewingLicense = viewingWorkspaceLicenseId
+            ? licenses.find((l) => l.id === viewingWorkspaceLicenseId) || null
+            : null;
+        return {
+            viewingWorkspaceLicenseId,
+            viewingLicense,
+            contacts: store.contacts,
+            campaigns: store.campaigns,
+            settings: publicSettings(),
+            categories: allKnownCategories()
+        };
     });
 
     rawHandle('license:admin-generate-key', async () => {
@@ -1578,6 +1636,11 @@ function registerIpcHandlers() {
         return res;
     });
 
+    rawHandle('license:admin-clear-audit-logs', async () => {
+        await requireAdminLicenseSession();
+        return licenseService.clearAuditLogs();
+    });
+
     const handleProtected = (channel, handler) => rawHandle(channel, async (event, ...args) => {
         await requireLicenseSession(channel === 'campaigns:start' || channel === 'campaigns:start-batch');
         return handler(event, ...args);
@@ -1587,7 +1650,8 @@ function registerIpcHandlers() {
     ipcMain.handle = handleProtected;
 
     ipcMain.handle('app:load-data', async () => {
-        if (activeLicenseSession && remoteSyncedLicenseId !== activeLicenseSession.licenseId) {
+        const targetWs = effectiveWorkspaceId();
+        if (activeLicenseSession && targetWs && remoteSyncedLicenseId !== targetWs) {
             await loadRemoteAppData();
         }
         return {
@@ -2842,8 +2906,8 @@ async function createWindow() {
     mainWindow = new BrowserWindow({
         width: 1360,
         height: 860,
-        minWidth: 860,
-        minHeight: 620,
+        minWidth: 640,
+        minHeight: 520,
         show: false,
         backgroundColor: '#f3f4f1',
         webPreferences: {
@@ -2853,6 +2917,54 @@ async function createWindow() {
             sandbox: true
         }
     });
+    const popupWindowSizes = {
+        'contact-dialog': { width: 740, height: 590, maximizable: false },
+        'import-dialog': { width: 480, height: 370, maximizable: false },
+        'campaign-dialog': { width: 920, height: 680, maximizable: true },
+        'settings-dialog': { width: 820, height: 640, maximizable: false },
+        'campaign-report-dialog': { width: 740, height: 540, maximizable: true },
+        'campaign-auto-dialog': { width: 500, height: 400, maximizable: false },
+        'campaign-filter-dialog': { width: 540, height: 540, maximizable: false },
+        'dynamic-campaign-dialog': { width: 820, height: 560, maximizable: true },
+        'compose-preview-dialog': { width: 740, height: 560, maximizable: true },
+        'attachment-preview-dialog': { width: 720, height: 540, maximizable: true },
+        'bulk-attachment-dialog': { width: 720, height: 540, maximizable: false },
+        'category-manager-dialog': { width: 500, height: 420, maximizable: false },
+        'dashboard-dialog': { width: 980, height: 680, maximizable: true },
+        'license-manager-dialog': { width: 920, height: 640, maximizable: true }
+    };
+
+    mainWindow.webContents.setWindowOpenHandler(({ frameName }) => {
+        const dims = popupWindowSizes[frameName] || { width: 760, height: 560, maximizable: false };
+        return {
+            action: 'allow',
+            overrideBrowserWindowOptions: {
+                parent: mainWindow,
+                width: dims.width,
+                height: dims.height,
+                minWidth: 420,
+                minHeight: 320,
+                frame: true,
+                minimizable: false,
+                maximizable: dims.maximizable === true,
+                resizable: true,
+                center: true,
+                autoHideMenuBar: true,
+                backgroundColor: '#f3f4f1',
+                webPreferences: {
+                    contextIsolation: true,
+                    nodeIntegration: false,
+                    sandbox: true
+                }
+            }
+        };
+    });
+
+    mainWindow.webContents.on('did-create-window', (childWin) => {
+        childWin.setMenuBarVisibility(false);
+        childWin.removeMenu();
+    });
+
     mainWindow.on('closed', () => {
         mainWindow = null;
     });
@@ -3001,6 +3113,8 @@ if (!gotSingleInstanceLock) {
 
         try {
             const saved = JSON.parse(await fs.readFile(storePath, 'utf8'));
+            localOwnerLicenseId = String(saved._ownerLicenseId || '');
+            delete saved._ownerLicenseId;
             store = { ...store, ...saved };
             if (!Array.isArray(store.deliveryLogs)) store.deliveryLogs = [];
             if (!Array.isArray(store.categories)) store.categories = [];

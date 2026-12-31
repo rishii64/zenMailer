@@ -93,9 +93,16 @@ function getPreferredTheme() {
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
+const desktopPopupWindows = new Map();
+
 function applyTheme(theme) {
     const resolved = theme === 'dark' ? 'dark' : 'light';
     document.documentElement.dataset.theme = resolved;
+    for (const { win } of desktopPopupWindows.values()) {
+        if (win && !win.closed && win.document?.documentElement) {
+            win.document.documentElement.dataset.theme = resolved;
+        }
+    }
     const toggleBtn = document.querySelector('#theme-toggle-btn');
     const toggleLabel = document.querySelector('#theme-toggle-label');
     if (toggleBtn) {
@@ -130,13 +137,134 @@ function showMessage(message, isError = false) {
     state.toastTimer = setTimeout(() => elements.toast.classList.remove('visible'), 3200);
 }
 
+const _origGetById = document.getElementById.bind(document);
+const _origQuerySelector = document.querySelector.bind(document);
+const _origQuerySelectorAll = document.querySelectorAll.bind(document);
+
+document.getElementById = (id) => {
+    const local = _origGetById(id);
+    if (local) return local;
+    for (const { win } of desktopPopupWindows.values()) {
+        if (win && !win.closed) {
+            const found = win.document?.getElementById(id);
+            if (found) return found;
+        }
+    }
+    return null;
+};
+
+document.querySelector = (sel) => {
+    const local = _origQuerySelector(sel);
+    if (local) return local;
+    for (const { win } of desktopPopupWindows.values()) {
+        if (win && !win.closed) {
+            const found = win.document?.querySelector(sel);
+            if (found) return found;
+        }
+    }
+    return null;
+};
+
+document.querySelectorAll = (sel) => {
+    const results = [..._origQuerySelectorAll(sel)];
+    for (const { win } of desktopPopupWindows.values()) {
+        if (win && !win.closed) {
+            results.push(...(win.document?.querySelectorAll(sel) || []));
+        }
+    }
+    return results;
+};
+
+function restorePopupDialogToMain(id) {
+    const entry = desktopPopupWindows.get(id);
+    if (!entry) return;
+    desktopPopupWindows.delete(id);
+    const { dlg, win } = entry;
+    if (dlg) {
+        dlg.classList.remove('desktop-popup-dialog');
+        dlg.removeAttribute('open');
+        if (dlg.ownerDocument !== document) {
+            document.body.appendChild(dlg);
+        }
+    }
+    if (win && !win.closed) {
+        try {
+            win.close();
+        } catch (_err) {}
+    }
+}
+
 function showDialog(id) {
-    document.getElementById(id).showModal();
+    const dlg = document.getElementById(id);
+    if (!dlg) return;
+
+    const existing = desktopPopupWindows.get(id);
+    if (existing && existing.win && !existing.win.closed) {
+        existing.win.focus();
+        return;
+    }
+
+    let popupWin = null;
+    try {
+        popupWin = window.open('', id, 'width=860,height=640');
+    } catch (_err) {
+        popupWin = null;
+    }
+
+    if (!popupWin || !popupWin.document) {
+        dlg.showModal();
+        return;
+    }
+
+    const pDoc = popupWin.document;
+    pDoc.documentElement.dataset.theme = document.documentElement.dataset.theme || 'light';
+    const titleText = dlg.querySelector('.dialog-header h2, .settings-header h2, .compose-header h2, .um-titlebar-left span, h2')?.textContent?.trim() || 'ZenMailer';
+    const cssHref = new URL('styles.css', window.location.href).href;
+    pDoc.head.innerHTML = `<meta charset="UTF-8"><meta name="color-scheme" content="light dark"><title>${escapeHtml(titleText)}</title><link rel="stylesheet" href="${cssHref}">`;
+    pDoc.body.className = 'desktop-popup-body';
+
+    dlg.classList.add('desktop-popup-dialog');
+    dlg.setAttribute('open', '');
+    pDoc.body.appendChild(dlg);
+
+    desktopPopupWindows.set(id, { win: popupWin, dlg });
+
+    pDoc.addEventListener('click', handleGlobalClick);
+    pDoc.addEventListener('keydown', handleGlobalPasteKeydown);
+    popupWin.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            hideDialog(id);
+        }
+    });
+    popupWin.addEventListener('beforeunload', () => {
+        const current = desktopPopupWindows.get(id);
+        if (!current) return;
+        desktopPopupWindows.delete(id);
+        if (current.dlg) {
+            current.dlg.classList.remove('desktop-popup-dialog');
+            current.dlg.removeAttribute('open');
+            document.body.appendChild(current.dlg);
+        }
+    });
 }
 
 function hideDialog(id) {
-    document.getElementById(id).close();
+    if (desktopPopupWindows.has(id)) {
+        restorePopupDialogToMain(id);
+        return;
+    }
+    const dlg = document.getElementById(id);
+    if (dlg && typeof dlg.close === 'function') {
+        dlg.close();
+    }
 }
+
+window.addEventListener('beforeunload', () => {
+    for (const id of [...desktopPopupWindows.keys()]) {
+        restorePopupDialogToMain(id);
+    }
+});
 
 function displayError(error) {
     showMessage(error.message || 'Something went wrong.', true);
@@ -1829,7 +1957,7 @@ async function startSelectedCampaign() {
     await startCampaignById(state.selectedCampaignId);
 }
 
-document.addEventListener('click', async (event) => {
+async function handleGlobalClick(event) {
     const action = event.target.closest('[data-action]')?.dataset.action;
     if (action) {
         try {
@@ -1947,7 +2075,8 @@ document.addEventListener('click', async (event) => {
     if (campaignRow) {
         selectCampaignRow(campaignRow.dataset.campaignId);
     }
-});
+}
+document.addEventListener('click', handleGlobalClick);
 
 document.querySelector('#contact-search').addEventListener('input', renderContacts);
 document.querySelector('#campaign-category').addEventListener('change', updateEligibleCount);
@@ -2122,6 +2251,12 @@ function showImportStep(step) {
     document.querySelector('#import-dialog').classList.toggle('is-step-2', isStep2);
     document.querySelector('#import-step-1').hidden = isStep2;
     document.querySelector('#import-step-2').hidden = !isStep2;
+    const importEntry = desktopPopupWindows.get('import-dialog');
+    if (importEntry?.win && !importEntry.win.closed) {
+        try {
+            importEntry.win.resizeTo(isStep2 ? 840 : 480, isStep2 ? 620 : 370);
+        } catch (_err) {}
+    }
 }
 
 function openImportModal() {
@@ -2350,7 +2485,7 @@ document.querySelector('#import-form').addEventListener('submit', async (event) 
     }
 });
 
-document.addEventListener('keydown', (event) => {
+function handleGlobalPasteKeydown(event) {
     if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'v') return;
     const importDialog = document.querySelector('#import-dialog');
     if (importDialog.open && !document.querySelector('#import-step-1').hidden) {
@@ -2370,7 +2505,8 @@ document.addEventListener('keydown', (event) => {
         if (clipRadio) clipRadio.checked = true;
         void loadClipboardIntoImport();
     }
-});
+}
+document.addEventListener('keydown', handleGlobalPasteKeydown);
 
 async function saveComposeCampaign(startImmediately = false) {
     clearComposeError();
@@ -4646,7 +4782,10 @@ function applyLicenseStatusUi(status) {
         if (shell) shell.inert = false;
         if (btnLabel) btnLabel.textContent = state.license.session?.role === 'admin' ? 'License (Admin)' : 'License';
     } else {
-        document.querySelectorAll('dialog[open]').forEach((dlg) => dlg.close());
+        document.querySelectorAll('dialog[open]').forEach((dlg) => {
+            if (dlg.id) hideDialog(dlg.id);
+            else dlg.close();
+        });
         overlay.hidden = false;
         if (shell) shell.inert = true;
         if (btnLabel) btnLabel.textContent = 'License';
@@ -4739,14 +4878,17 @@ function renderLicenseAdminPanels() {
             const toggleStatus = l.status === 'active' ? 'suspended' : 'active';
             const toggleLabel = l.status === 'active' ? 'Suspend' : 'Activate';
             const actionsHtml = l.isAdminLicense
-                ? '<span class="lic-pill is-admin" title="Administrator license cannot be suspended or revoked">Protected (Admin)</span>'
-                : `<button class="compact-action" type="button" data-lic-toggle-id="${escapeHtml(l.id)}" data-lic-toggle-status="${toggleStatus}">${toggleLabel}</button>
+                ? `<span class="lic-pill is-admin" title="Administrator license cannot be suspended or revoked">Protected (Admin)</span>
+                   <button class="compact-action" type="button" data-lic-view-ws="${escapeHtml(l.id)}">View Data</button>`
+                : `<button class="compact-action" type="button" data-lic-view-ws="${escapeHtml(l.id)}">View Data</button>
+                   <button class="compact-action" type="button" data-lic-toggle-id="${escapeHtml(l.id)}" data-lic-toggle-status="${toggleStatus}">${toggleLabel}</button>
                    ${l.status !== 'revoked' ? `<button class="compact-action compact-action-danger" type="button" data-lic-toggle-id="${escapeHtml(l.id)}" data-lic-toggle-status="revoked">Revoke</button>` : ''}`;
             return `<tr>
                 <td><code>${escapeHtml(l.licenseKey)}</code></td>
                 <td>${escapeHtml(l.label || '—')}</td>
                 <td>${escapeHtml(l.isAdminLicense ? 'admin' : (l.role || 'user'))}</td>
                 <td>${l.activeDevices} / ${l.maxMachines}</td>
+                <td>${Number(l.contactsCount) || 0} contacts · ${Number(l.campaignsCount) || 0} campaigns</td>
                 <td>${escapeHtml(expiryText)}${l.expired ? ' (Expired)' : ''}</td>
                 <td>${licStatusPill(l.status, l.expired)}</td>
                 <td>${actionsHtml}</td>
@@ -4787,15 +4929,26 @@ function renderLicenseAdminPanels() {
     }
 
     const auditBody = document.querySelector('#lic-audit-body');
+    const clearAuditBtn = document.querySelector('#lic-clear-audit-btn');
+    if (clearAuditBtn) {
+        clearAuditBtn.disabled = !(data.auditLogs && data.auditLogs.length > 0);
+    }
     if (auditBody) {
-        auditBody.innerHTML = (data.auditLogs || []).map((a) => `<tr>
-            <td>${escapeHtml(formatDateTimeCell(a.created_at))}</td>
-            <td>${licAuditPill(a.event_type)}</td>
-            <td>${escapeHtml(a.user_id || '—')}</td>
-            <td title="${escapeHtml(a.license_key || '')}">${a.license_key ? `<code>${escapeHtml(a.license_key)}</code>` : '—'}</td>
-            <td title="${escapeHtml(a.machine_id || '')}">${a.machine_id ? `<code>${escapeHtml(a.machine_id)}</code>` : '—'}</td>
+        auditBody.innerHTML = (data.auditLogs || []).map((a) => {
+            const createdAt = a.createdAt || a.created_at || '';
+            const eventType = a.eventType || a.event_type || '';
+            const userId = a.userId || a.user_id || '';
+            const licKey = a.licenseKey || a.license_key || '';
+            const machineId = a.machineId || a.machine_id || '';
+            return `<tr>
+            <td>${escapeHtml(formatDateTimeCell(createdAt))}</td>
+            <td>${licAuditPill(eventType)}</td>
+            <td>${escapeHtml(userId || '—')}</td>
+            <td title="${escapeHtml(licKey)}">${licKey ? `<code>${escapeHtml(licKey)}</code>` : '—'}</td>
+            <td title="${escapeHtml(machineId)}">${machineId ? `<code>${escapeHtml(machineId)}</code>` : '—'}</td>
             <td title="${escapeHtml(a.details || '')}">${escapeHtml(a.details || '—')}</td>
-        </tr>`).join('') || '<tr><td colspan="6">No audit entries yet.</td></tr>';
+        </tr>`;
+        }).join('') || '<tr><td colspan="6">No audit entries yet.</td></tr>';
     }
 }
 
@@ -4814,7 +4967,7 @@ async function openLicenseManager() {
     const dbStatusEl = document.querySelector('#lic-db-status');
     if (dbStatusEl) {
         dbStatusEl.textContent = state.license.dbConnected
-            ? 'Central Database: Connected · Shared workspace synced across authorized machines'
+            ? 'Central Database: Connected · Data isolated per license key (Admin can inspect all)'
             : 'Central Database: Ready';
     }
 
@@ -4974,8 +5127,215 @@ document.querySelector('#license-manager-dialog').addEventListener('click', asyn
         } catch (error) {
             showLicenseAdminError(error.message || 'Could not release device.');
         }
+        return;
+    }
+
+    const viewWsBtn = event.target.closest('[data-lic-view-ws]');
+    if (viewWsBtn) {
+        try {
+            await switchAdminWorkspaceView(viewWsBtn.dataset.licViewWs);
+            hideDialog('license-manager-dialog');
+        } catch (error) {
+            showLicenseAdminError(error.message || 'Could not switch workspace.');
+        }
+        return;
+    }
+
+    if (event.target.closest('#lic-clear-audit-btn')) {
+        if (!window.confirm('Clear all license audit logs from the database? This cannot be undone.')) return;
+        try {
+            const out = await api.clearLicenseAuditLogs();
+            await refreshLicenseAdminOverview();
+            showMessage(`Cleared ${out?.deleted ?? 0} audit log entries.`);
+        } catch (error) {
+            showLicenseAdminError(error.message || 'Could not clear audit logs.');
+        }
     }
 });
+
+async function switchAdminWorkspaceView(targetLicenseId = '') {
+    const res = await api.switchAdminWorkspace(targetLicenseId);
+    state.contacts = res.contacts || [];
+    state.campaigns = res.campaigns || [];
+    state.categories = res.categories || [];
+    state.settings = res.settings || {};
+    state.selectedCampaignId = state.campaigns[0]?.id || null;
+    renderAll();
+
+    const banner = document.querySelector('#admin-workspace-banner');
+    const bannerText = document.querySelector('#admin-workspace-banner-text');
+    if (res.viewingWorkspaceLicenseId && res.viewingLicense) {
+        bannerText.textContent = `Viewing synced workspace: ${res.viewingLicense.licenseKey}${res.viewingLicense.label ? ` (${res.viewingLicense.label})` : ''}`;
+        banner.hidden = false;
+        showMessage(`Loaded workspace for ${res.viewingLicense.licenseKey}.`);
+    } else {
+        banner.hidden = true;
+        showMessage('Returned to your Admin workspace.');
+    }
+}
+
+document.querySelector('#admin-workspace-return-btn')?.addEventListener('click', () => {
+    void switchAdminWorkspaceView('');
+});
+
+/* Responsive Sidebar & Customizable Toolbar Drawer */
+const TOOLBAR_PREFS_KEY = 'zenmailer-toolbar-prefs';
+const TOOLBAR_ITEMS_META = [
+    { id: 'new-contact', label: 'New contact', action: 'new-contact', defaultVisible: true },
+    { id: 'import', label: 'Import data', action: 'import', defaultVisible: true },
+    { id: 'compose', label: 'Compose new', action: 'compose', defaultVisible: true },
+    { id: 'start', label: 'Start now', action: 'start', defaultVisible: true },
+    { id: 'stop', label: 'Stop now', action: 'stop', defaultVisible: true },
+    { id: 'dashboard', label: 'Analytics', action: 'dashboard', defaultVisible: true },
+    { id: 'license', label: 'License', action: 'license', defaultVisible: true },
+    { id: 'settings', label: 'App settings', action: 'settings', defaultVisible: true },
+    { id: 'language', label: 'Language', action: null, defaultVisible: true },
+    { id: 'theme', label: 'Theme', action: null, defaultVisible: true }
+];
+
+function loadToolbarPrefs() {
+    const defaults = Object.fromEntries(TOOLBAR_ITEMS_META.map((item) => [item.id, item.defaultVisible]));
+    try {
+        const saved = JSON.parse(localStorage.getItem(TOOLBAR_PREFS_KEY) || '{}');
+        return { ...defaults, ...(saved && typeof saved === 'object' ? saved : {}) };
+    } catch (_err) {
+        return defaults;
+    }
+}
+
+function saveToolbarPrefs(prefs) {
+    try {
+        localStorage.setItem(TOOLBAR_PREFS_KEY, JSON.stringify(prefs));
+    } catch (_err) {}
+}
+
+function syncToolbarDrawer() {
+    const prefs = loadToolbarPrefs();
+    const drawerActionsEl = document.querySelector('#toolbar-drawer-actions');
+    const drawerPrefsEl = document.querySelector('#toolbar-drawer-prefs');
+    const badgeEl = document.querySelector('#toolbar-drawer-badge');
+    if (!drawerActionsEl || !drawerPrefsEl) return;
+
+    let hiddenCount = 0;
+    const overflowButtons = [];
+
+    for (const item of TOOLBAR_ITEMS_META) {
+        const topEl = document.querySelector(`.toolbar [data-tool-id="${item.id}"]`);
+        if (!topEl) continue;
+        const isVisiblePref = prefs[item.id] !== false;
+        topEl.classList.toggle('tool-hidden-by-pref', !isVisiblePref);
+        const computedHidden = window.getComputedStyle(topEl).display === 'none';
+        if (!isVisiblePref || computedHidden) {
+            hiddenCount += 1;
+            overflowButtons.push(item);
+        }
+    }
+
+    if (badgeEl) {
+        badgeEl.textContent = String(hiddenCount);
+        badgeEl.hidden = hiddenCount === 0;
+    }
+
+    drawerActionsEl.innerHTML = overflowButtons.length > 0
+        ? overflowButtons.map((item) => {
+            if (item.id === 'theme') {
+                const isDark = document.documentElement.dataset.theme === 'dark';
+                return `<button class="tool-button" type="button" data-drawer-theme="true">${isDark ? 'Switch to Light' : 'Switch to Dark'}</button>`;
+            }
+            if (item.id === 'language') {
+                return `<button class="tool-button" type="button" data-drawer-lang="true">Language: ${escapeHtml(document.querySelector('#language-select')?.value || 'English')}</button>`;
+            }
+            const srcBtn = document.querySelector(`.toolbar [data-tool-id="${item.id}"]`);
+            const disabledAttr = srcBtn?.disabled ? 'disabled' : '';
+            return `<button class="tool-button" type="button" data-drawer-action="${escapeHtml(item.action)}" ${disabledAttr}>${escapeHtml(item.label)}</button>`;
+        }).join('')
+        : '<span class="muted-copy">All toolbar actions are currently visible in the top bar. Uncheck items on the right to move them into this drawer.</span>';
+
+    drawerPrefsEl.innerHTML = TOOLBAR_ITEMS_META.map((item) => `
+        <label class="toolbar-pref-item">
+            <input type="checkbox" data-tool-pref-id="${escapeHtml(item.id)}" ${prefs[item.id] !== false ? 'checked' : ''}>
+            <span>${escapeHtml(item.label)}</span>
+        </label>
+    `).join('');
+}
+
+function setSidebarDrawerOpen(open) {
+    const shell = document.querySelector('.app-shell');
+    const backdrop = document.querySelector('#sidebar-backdrop');
+    const toggleBtn = document.querySelector('#sidebar-drawer-toggle');
+    if (!shell) return;
+    shell.classList.toggle('sidebar-drawer-open', Boolean(open));
+    if (backdrop) backdrop.hidden = !open;
+    if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(Boolean(open)));
+}
+
+document.querySelector('#sidebar-drawer-toggle')?.addEventListener('click', () => {
+    const isOpen = document.querySelector('.app-shell')?.classList.contains('sidebar-drawer-open');
+    setSidebarDrawerOpen(!isOpen);
+});
+
+document.querySelector('#sidebar-backdrop')?.addEventListener('click', () => {
+    setSidebarDrawerOpen(false);
+});
+
+document.querySelector('#category-list')?.addEventListener('click', () => {
+    if (window.innerWidth <= 920) setSidebarDrawerOpen(false);
+});
+
+document.querySelector('#toolbar-drawer-btn')?.addEventListener('click', () => {
+    const drawer = document.querySelector('#toolbar-drawer');
+    const btn = document.querySelector('#toolbar-drawer-btn');
+    if (!drawer) return;
+    const nextOpen = drawer.hidden;
+    if (nextOpen) syncToolbarDrawer();
+    drawer.hidden = !nextOpen;
+    if (btn) btn.setAttribute('aria-expanded', String(nextOpen));
+});
+
+document.querySelector('#toolbar-drawer-actions')?.addEventListener('click', (event) => {
+    const actionBtn = event.target.closest('[data-drawer-action]');
+    if (actionBtn) {
+        const target = document.querySelector(`.toolbar [data-action="${actionBtn.dataset.drawerAction}"]`);
+        document.querySelector('#toolbar-drawer').hidden = true;
+        target?.click();
+        return;
+    }
+    if (event.target.closest('[data-drawer-theme]')) {
+        document.querySelector('#theme-toggle-btn')?.click();
+        syncToolbarDrawer();
+        return;
+    }
+    if (event.target.closest('[data-drawer-lang]')) {
+        showMessage(`Current language: ${document.querySelector('#language-select')?.value || 'English'}`);
+    }
+});
+
+document.querySelector('#toolbar-drawer-prefs')?.addEventListener('change', (event) => {
+    const cb = event.target.closest('[data-tool-pref-id]');
+    if (!cb) return;
+    const prefs = loadToolbarPrefs();
+    prefs[cb.dataset.toolPrefId] = cb.checked;
+    saveToolbarPrefs(prefs);
+    syncToolbarDrawer();
+});
+
+document.querySelector('#toolbar-reset-btn')?.addEventListener('click', () => {
+    localStorage.removeItem(TOOLBAR_PREFS_KEY);
+    syncToolbarDrawer();
+});
+
+window.addEventListener('resize', () => {
+    if (window.innerWidth > 920) setSidebarDrawerOpen(false);
+    if (window.innerWidth > 1200) {
+        const drawer = document.querySelector('#toolbar-drawer');
+        const btn = document.querySelector('#toolbar-drawer-btn');
+        if (drawer) drawer.hidden = true;
+        if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+    syncToolbarDrawer();
+});
+
+syncToolbarDrawer();
 
 async function loadAppData() {
     const data = await api.loadData();

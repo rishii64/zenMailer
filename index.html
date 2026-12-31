@@ -12,8 +12,18 @@
 <body>
     <div class="app-shell">
         <section class="toolbar" aria-label="Main actions">
+            <button id="sidebar-drawer-toggle" class="tool-button drawer-toggle-btn" type="button" title="Toggle categories &amp; sender drawer" aria-expanded="false">
+                <span class="tool-symbol" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="3" y1="6" x2="21" y2="6" />
+                        <line x1="3" y1="12" x2="21" y2="12" />
+                        <line x1="3" y1="18" x2="21" y2="18" />
+                    </svg>
+                </span>
+            </button>
+
             <div class="toolbar-group">
-                <button class="tool-button" type="button" data-action="new-contact">
+                <button class="tool-button" type="button" data-action="new-contact" data-tool-id="new-contact">
                     <span class="tool-symbol" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
                             stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -25,7 +35,7 @@
                     </span>
                     <span>New contact</span>
                 </button>
-                <button class="tool-button" type="button" data-action="import">
+                <button class="tool-button" type="button" data-action="import" data-tool-id="import">
                     <span class="tool-symbol" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
                             stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -41,7 +51,7 @@
             <span class="toolbar-divider" aria-hidden="true"></span>
 
             <div class="toolbar-group">
-                <button class="tool-button primary-tool" type="button" data-action="compose">
+                <button class="tool-button primary-tool" type="button" data-action="compose" data-tool-id="compose">
                     <span class="tool-symbol" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
                             stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -51,7 +61,7 @@
                     </span>
                     <span>Compose new</span>
                 </button>
-                <button class="tool-button start-tool" type="button" data-action="start">
+                <button class="tool-button start-tool" type="button" data-action="start" data-tool-id="start">
                     <span class="tool-symbol" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
                             <polygon points="6 4 20 12 6 20 6 4" />
@@ -59,7 +69,7 @@
                     </span>
                     <span>Start now</span>
                 </button>
-                <button class="tool-button stop-tool" type="button" data-action="stop" disabled>
+                <button class="tool-button stop-tool" type="button" data-action="stop" data-tool-id="stop" disabled>
                     <span class="tool-symbol" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
                             <rect x="5" y="5" width="14" height="14" rx="2" />
@@ -72,7 +82,7 @@
             <span class="toolbar-spacer"></span>
 
             <div class="toolbar-right">
-                <button id="dashboard-btn" class="tool-button dashboard-tool" type="button" data-action="dashboard">
+                <button id="dashboard-btn" class="tool-button dashboard-tool" type="button" data-action="dashboard" data-tool-id="dashboard">
                     <span class="tool-symbol" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"
                             stroke-linecap="round" stroke-linejoin="round">
@@ -84,7 +94,7 @@
                     </span>
                     <span>Analytics</span>
                 </button>
-                <button id="license-btn" class="tool-button license-tool" type="button" data-action="license" title="License & Device Activation">
+                <button id="license-btn" class="tool-button license-tool" type="button" data-action="license" data-tool-id="license" title="License & Device Activation">
                     <span class="tool-symbol" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"
                             stroke-linecap="round" stroke-linejoin="round">
@@ -94,7 +104,7 @@
                     </span>
                     <span id="license-btn-label">License</span>
                 </button>
-                <button class="tool-button settings-tool" type="button" data-action="settings">
+                <button class="tool-button settings-tool" type="button" data-action="settings" data-tool-id="settings">
                     <span class="tool-symbol" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"
                             stroke-linecap="round" stroke-linejoin="round">
@@ -105,19 +115,56 @@
                     </span>
                     <span>App settings</span>
                 </button>
-                <div class="language-wrap">
+                <div class="language-wrap" data-tool-id="language">
                     <span class="language-label">Language</span>
                     <select id="language-select" aria-label="Language"><option>English</option></select>
                 </div>
-                <button id="theme-toggle-btn" class="theme-toggle" type="button" aria-label="Toggle dark theme" aria-pressed="false" title="Switch to dark theme">
+                <button id="theme-toggle-btn" class="theme-toggle" type="button" data-tool-id="theme" aria-label="Toggle dark theme" aria-pressed="false" title="Switch to dark theme">
                     <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
                     <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
                     <span id="theme-toggle-label">Dark</span>
                 </button>
+                <button id="toolbar-drawer-btn" class="tool-button drawer-customize-btn" type="button" title="Toolbar drawer &amp; customize" aria-expanded="false">
+                    <span class="tool-symbol" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" />
+                            <line x1="12" y1="21" x2="12" y2="12" /><line x1="12" y1="8" x2="12" y2="3" />
+                            <line x1="20" y1="21" x2="20" y2="16" /><line x1="20" y1="12" x2="20" y2="3" />
+                            <line x1="1" y1="14" x2="7" y2="14" /><line x1="9" y1="8" x2="15" y2="8" /><line x1="17" y1="16" x2="23" y2="16" />
+                        </svg>
+                    </span>
+                    <span class="drawer-btn-label">Drawer</span>
+                    <span id="toolbar-drawer-badge" class="drawer-badge" hidden>0</span>
+                </button>
             </div>
         </section>
 
+        <section id="toolbar-drawer" class="toolbar-drawer" aria-label="Toolbar drawer" hidden>
+            <div class="toolbar-drawer-inner">
+                <div class="toolbar-drawer-col">
+                    <div class="toolbar-drawer-head">
+                        <strong>Quick Actions &amp; Overflow</strong>
+                        <span class="muted-copy">Actions hidden from the top bar appear here</span>
+                    </div>
+                    <div id="toolbar-drawer-actions" class="toolbar-drawer-actions"></div>
+                </div>
+                <div class="toolbar-drawer-col toolbar-drawer-prefs-col">
+                    <div class="toolbar-drawer-head">
+                        <strong>Customize Top Toolbar</strong>
+                        <button id="toolbar-reset-btn" class="compact-action" type="button">Reset default</button>
+                    </div>
+                    <div id="toolbar-drawer-prefs" class="toolbar-drawer-prefs"></div>
+                </div>
+            </div>
+        </section>
+
+        <div id="admin-workspace-banner" class="admin-workspace-banner" hidden>
+            <span id="admin-workspace-banner-text">Viewing synced user workspace</span>
+            <button id="admin-workspace-return-btn" class="compact-action compact-action-emerald" type="button">Return to My Workspace</button>
+        </div>
+
         <main class="workspace">
+            <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
             <aside class="sidebar">
                 <div class="sidebar-tabs" role="tablist" aria-label="Address book navigation">
                     <button class="sidebar-tab active" id="category-tab" type="button" role="tab"
@@ -1931,6 +1978,7 @@
                                 <th>Label</th>
                                 <th>Role</th>
                                 <th>Machines</th>
+                                <th>Synced Data</th>
                                 <th>Expiry</th>
                                 <th>Status</th>
                                 <th>Actions</th>
@@ -2007,7 +2055,10 @@
                         <tbody id="lic-bindings-body"></tbody>
                     </table>
                 </div>
-                <h3 class="lic-section-title">Recent Audit Logs</h3>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+                    <h3 class="lic-section-title" style="margin:0;">Recent Audit Logs</h3>
+                    <button id="lic-clear-audit-btn" class="compact-action compact-action-danger" type="button">Clear Audit Logs</button>
+                </div>
                 <div class="dash-table-wrap">
                     <table class="data-table">
                         <thead>

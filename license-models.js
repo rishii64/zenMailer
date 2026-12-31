@@ -285,6 +285,10 @@ function createMongooseLicenseStore(connection = mongoose) {
             const docs = await LicenseAuditLog.find().sort({ createdAt: -1 }).limit(safeLimit).lean();
             return docs.map(serializeAuditLog);
         },
+        async clearAuditLogs() {
+            const res = await LicenseAuditLog.deleteMany({});
+            return { deleted: res.deletedCount || 0 };
+        },
 
         isReady() {
             return connection.readyState === 1;

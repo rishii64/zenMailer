@@ -372,21 +372,41 @@ test('activateByKey validates admin and user keys without username/password and 
         /already active on another device/i
     );
 
-    // Admin saves data to shared central workspace, user machine reads the same shared workspace
-    await appDataStore.saveWorkspace(SHARED_WORKSPACE_KEY, {
-        contacts: [{ id: 'c-shared', email: 'lead@acme.com', name: 'Lead', consent: true }],
+    // User key 1 saves data to its own isolated workspace; User key 2 cannot see it; Admin can inspect summary & workspace
+    const userKey2 = await service.createLicense({
+        label: 'Marketing Rep',
+        role: 'user',
+        maxMachines: 1,
+        validityDays: 30
+    });
+    await appDataStore.saveWorkspace(userKey.id, {
+        contacts: [{ id: 'c-u1', email: 'lead@acme.com', name: 'Lead', consent: true }],
+        campaigns: [{ id: 'cmp-u1', subject: 'User 1 Mail', status: 'draft', order: 0 }],
         categories: ['Leads']
     });
-    const shared = await appDataStore.getWorkspace(SHARED_WORKSPACE_KEY);
-    assert.equal(shared.hasData, true);
-    assert.equal(shared.contacts[0].email, 'lead@acme.com');
-    assert.deepEqual(shared.categories, ['Leads']);
+
+    const u1Workspace = await appDataStore.getWorkspace(userKey.id);
+    assert.equal(u1Workspace.hasData, true);
+    assert.equal(u1Workspace.contacts[0].email, 'lead@acme.com');
+
+    const u2Workspace = await appDataStore.getWorkspace(userKey2.id);
+    assert.equal(u2Workspace.hasData, false);
+    assert.equal(u2Workspace.contacts.length, 0);
+
+    const summary = await appDataStore.getWorkspaceSummary(userKey.id);
+    assert.deepEqual(summary, { contactsCount: 1, campaignsCount: 1, logsCount: 0 });
 
     // User key cannot suspend admin license
     await assert.rejects(
         () => service.updateLicense({ id: adminLogin.session.licenseId, status: 'suspended' }),
         /administrator license cannot be suspended/i
     );
+
+    // Clear audit logs removes existing entries cleanly
+    assert.ok((await service.listAuditLogs()).length > 0);
+    const cleared = await service.clearAuditLogs();
+    assert.ok(cleared.deleted > 0);
+    assert.equal((await service.listAuditLogs()).length, 0);
 });
 
 test('runtime vault seals mongoUri and port without plaintext leakage and rejects tampering', () => {

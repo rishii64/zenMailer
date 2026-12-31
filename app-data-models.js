@@ -139,6 +139,16 @@ function createMongooseAppDataStore(connection = mongoose) {
                 DeliveryLog.syncIndexes()
             ]);
         },
+        async getWorkspaceSummary(licenseId) {
+            const licKey = String(licenseId || '');
+            if (!licKey) return { contactsCount: 0, campaignsCount: 0, logsCount: 0 };
+            const [contactsCount, campaignsCount, logsCount] = await Promise.all([
+                Contact.countDocuments({ licenseId: licKey }),
+                Campaign.countDocuments({ licenseId: licKey }),
+                DeliveryLog.countDocuments({ licenseId: licKey })
+            ]);
+            return { contactsCount, campaignsCount, logsCount };
+        },
         async getWorkspace(licenseId) {
             const licKey = String(licenseId || '');
             if (!licKey) throw new Error('License ID is required.');
@@ -337,6 +347,14 @@ function createMemoryAppDataStore() {
 
     return {
         async syncIndexes() {},
+        async getWorkspaceSummary(licenseId) {
+            const ws = ensureWorkspace(licenseId);
+            return {
+                contactsCount: ws.contacts.length,
+                campaignsCount: ws.campaigns.length,
+                logsCount: ws.deliveryLogs.length
+            };
+        },
         async getWorkspace(licenseId) {
             const ws = ensureWorkspace(licenseId);
             return cloneJson(ws);
