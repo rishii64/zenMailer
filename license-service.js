@@ -88,7 +88,6 @@ function createMemoryLicenseStore() {
                 licenseKey: obj.licenseKey,
                 label: obj.label || '',
                 role: obj.role === 'admin' ? 'admin' : 'user',
-                maxUsers: obj.maxUsers,
                 maxMachines: obj.maxMachines,
                 validityDays: obj.validityDays ?? null,
                 expiresAt: isoOrNull(obj.expiresAt),
@@ -314,7 +313,6 @@ class LicenseService {
             licenseKey: normalizeLicenseKey(licenseKey),
             label: 'Default Administrator License',
             role: 'admin',
-            maxUsers: 5,
             maxMachines: 1,
             validityDays: 365,
             expiresAt: null,
@@ -361,7 +359,6 @@ class LicenseService {
             licenseKey: license.licenseKey,
             licenseLabel: license.label || '',
             licenseStatus: license.status,
-            maxUsers: license.maxUsers,
             maxMachines: license.maxMachines,
             validityDays: license.validityDays,
             activatedAt: license.activatedAt || '',
@@ -635,12 +632,11 @@ class LicenseService {
         }));
     }
 
-    async createLicense({ licenseKey = '', label = '', role = 'user', maxUsers = 1, maxMachines = 1, validityDays = 365, expiresAt = null } = {}) {
+    async createLicense({ licenseKey = '', label = '', role = 'user', maxMachines = 1, validityDays = 365, expiresAt = null } = {}) {
         const key = normalizeLicenseKey(licenseKey) || generateLicenseKey();
         const existing = await this.store.findLicenseByKey(key);
         if (existing) throw new Error(`License key "${key}" already exists.`);
         const safeRole = role === 'admin' ? 'admin' : 'user';
-        const safeMaxUsers = Math.max(1, Math.floor(Number(maxUsers) || 1));
         const safeMaxMachines = Math.max(1, Math.floor(Number(maxMachines) || 1));
         const safeValidity = validityDays === '' || validityDays === null || validityDays === undefined
             ? null
@@ -653,7 +649,6 @@ class LicenseService {
             licenseKey: key,
             label: String(label || '').trim(),
             role: safeRole,
-            maxUsers: safeMaxUsers,
             maxMachines: safeMaxMachines,
             validityDays: safeValidity,
             expiresAt: expiresAt ? new Date(expiresAt) : null,
@@ -663,13 +658,13 @@ class LicenseService {
 
         await this.logAudit('license_created', {
             licenseKey: key,
-            details: `Role: ${safeRole}, Max users: ${safeMaxUsers}, Max machines: ${safeMaxMachines}, Validity: ${safeValidity || 'none'}d`
+            details: `Role: ${safeRole}, Max machines: ${safeMaxMachines}, Validity: ${safeValidity || 'none'}d`
         });
         const all = await this.listLicenses();
         return all.find((l) => l.id === created.id) || created;
     }
 
-    async updateLicense({ id, label, role, maxUsers, maxMachines, validityDays, expiresAt, status } = {}) {
+    async updateLicense({ id, label, role, maxMachines, validityDays, expiresAt, status } = {}) {
         const current = await this.store.findLicenseById(id);
         if (!current) throw new Error('License not found.');
 
@@ -685,7 +680,6 @@ class LicenseService {
         }
 
         const nextLabel = label !== undefined ? String(label).trim() : current.label;
-        const nextMaxUsers = maxUsers !== undefined ? Math.max(1, Math.floor(Number(maxUsers) || 1)) : current.maxUsers;
         const nextMaxMachines = maxMachines !== undefined ? Math.max(1, Math.floor(Number(maxMachines) || 1)) : current.maxMachines;
         const nextValidity = validityDays !== undefined
             ? (validityDays === '' || validityDays === null ? null : Math.max(1, Math.floor(Number(validityDays) || 1)))
@@ -703,7 +697,6 @@ class LicenseService {
         await this.store.updateLicense(id, {
             label: nextLabel,
             role: nextRole,
-            maxUsers: nextMaxUsers,
             maxMachines: nextMaxMachines,
             validityDays: nextValidity,
             expiresAt: nextExpiry,
@@ -716,7 +709,7 @@ class LicenseService {
 
         await this.logAudit('license_updated', {
             licenseKey: current.licenseKey,
-            details: `Status: ${nextStatus}, Max users: ${nextMaxUsers}, Max machines: ${nextMaxMachines}`
+            details: `Status: ${nextStatus}, Max machines: ${nextMaxMachines}`
         });
         const all = await this.listLicenses();
         return all.find((l) => l.id === id);
@@ -738,11 +731,6 @@ class LicenseService {
 
         const exists = await this.store.findUserByUserId(normUser);
         if (exists) throw new Error(`User "${normUser}" already exists.`);
-
-        const userCount = await this.store.countUsersByLicense(license.id);
-        if (userCount >= license.maxUsers) {
-            throw new Error(`License "${license.licenseKey}" has reached its max user limit (${license.maxUsers}).`);
-        }
 
         const safeRole = role === 'admin' ? 'admin' : 'user';
         const created = await this.store.createUser({
@@ -771,10 +759,6 @@ class LicenseService {
         if (nextLicenseId !== current.licenseId) {
             const targetLic = await this.store.findLicenseById(nextLicenseId);
             if (!targetLic) throw new Error('Target license not found.');
-            const count = await this.store.countUsersByLicense(targetLic.id);
-            if (count >= targetLic.maxUsers) {
-                throw new Error(`Target license has reached its max user limit (${targetLic.maxUsers}).`);
-            }
         }
 
         const nextName = displayName !== undefined ? String(displayName).trim() : current.displayName;

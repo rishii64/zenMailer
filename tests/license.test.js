@@ -104,13 +104,12 @@ test('enforces single-machine binding, rejects concurrent device, and allows tra
     assert.ok(auditEvents.includes('deactivation'));
 });
 
-test('validates credentials, mismatched license keys, maxUsers limits, and admin protections', async () => {
+test('validates credentials, mismatched license keys, and admin protections', async () => {
     const service = await createTestService();
     const key2 = generateLicenseKey();
     const lic2 = await service.createLicense({
         licenseKey: key2,
         label: 'Single Seat',
-        maxUsers: 1,
         maxMachines: 1,
         validityDays: 30
     });
@@ -123,11 +122,6 @@ test('validates credentials, mismatched license keys, maxUsers limits, and admin
         licenseId: lic2.id
     });
     assert.equal(user1.userId, 'alice@company.com');
-
-    await assert.rejects(
-        () => service.createUser({ userId: 'bob@company.com', password: 'Password123!', licenseId: lic2.id }),
-        /max user limit/i
-    );
 
     await assert.rejects(
         () => service.activateAndLogin({ userId: 'alice@company.com', password: 'WrongPassword', licenseKey: key2, machineId: 'DEV-ALICE1' }),
@@ -182,7 +176,6 @@ test('enforces validity period expiry and works end-to-end over central HTTP ser
         // Create a 7-day trial license + user via Admin HTTP endpoints
         const trialLic = await clientA.createLicense(loginA.sessionToken, {
             label: 'Trial HTTP',
-            maxUsers: 1,
             maxMachines: 1,
             validityDays: 7
         });
@@ -273,7 +266,6 @@ test('app-data routes store and isolate contacts, campaigns, categories, setting
         });
         const secondLic = await adminClient.createLicense(adminLogin.sessionToken, {
             label: 'Workspace B',
-            maxUsers: 1,
             maxMachines: 1
         });
         await adminClient.createUser(adminLogin.sessionToken, {

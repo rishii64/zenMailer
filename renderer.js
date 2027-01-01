@@ -4835,7 +4835,7 @@ function renderLicenseSessionPanel() {
         <div class="lic-info-card"><span>Expiry / Validity</span><strong>${escapeHtml(expiryLabel)}</strong></div>
         <div class="lic-info-card"><span>Bound Device ID</span><strong>${escapeHtml(s.machineId)}</strong></div>
         <div class="lic-info-card"><span>Hostname &amp; Platform</span><strong>${escapeHtml(s.machineName)} (${escapeHtml(s.platform)})</strong></div>
-        <div class="lic-info-card"><span>Max Users / Machines</span><strong>${s.maxUsers} user${s.maxUsers === 1 ? '' : 's'} · ${s.maxMachines} machine${s.maxMachines === 1 ? '' : 's'}</strong></div>
+        <div class="lic-info-card"><span>Max Machines</span><strong>${s.maxMachines} machine${s.maxMachines === 1 ? '' : 's'}</strong></div>
         <div class="lic-info-card"><span>Last Validated</span><strong>${escapeHtml(formatDateTimeCell(s.lastHeartbeatAt))}</strong></div>
     `;
 }
@@ -4867,7 +4867,7 @@ function renderLicenseAdminPanels() {
     const licSelect = document.querySelector('#lic-user-new-license');
     if (licSelect) {
         licSelect.innerHTML = (data.licenses || [])
-            .map((l) => `<option value="${escapeHtml(l.id)}">${escapeHtml(l.licenseKey)} (${l.userCount}/${l.maxUsers} users)</option>`)
+            .map((l) => `<option value="${escapeHtml(l.id)}">${escapeHtml(l.licenseKey)} (${l.activeDevices}/${l.maxMachines} machines)</option>`)
             .join('');
     }
 
@@ -5044,7 +5044,6 @@ document.querySelector('#lic-create-form').addEventListener('submit', async (eve
             licenseKey: document.querySelector('#lic-new-key').value.trim(),
             label: document.querySelector('#lic-new-label').value.trim(),
             role: document.querySelector('#lic-new-role')?.value || 'user',
-            maxUsers: 1,
             maxMachines: Number(document.querySelector('#lic-new-max-machines').value) || 1,
             validityDays: document.querySelector('#lic-new-validity-days').value ? Number(document.querySelector('#lic-new-validity-days').value) : null,
             expiresAt: document.querySelector('#lic-new-expires-at').value || null
